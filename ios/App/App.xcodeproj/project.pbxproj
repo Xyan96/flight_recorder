@@ -16,6 +16,12 @@
 		504EC3121FED79650016851F /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 504EC3101FED79650016851F /* LaunchScreen.storyboard */; };
 		50B271D11FEDC1A000F3C39B /* public in Resources */ = {isa = PBXBuildFile; fileRef = 50B271D01FEDC1A000F3C39B /* public */; };
 		54A100012DEB000100000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 54A100002DEB000100000001 /* PrivacyInfo.xcprivacy */; };
+		FA2400022026102400000002 /* FlightBackupPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2400012026102400000001 /* FlightBackupPlugin.swift */; };
+		FA2500022026102500000002 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2500012026102500000001 /* SceneDelegate.swift */; };
+		FB0500022026110500000001 /* FlightStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0500012026110500000001 /* FlightStore.swift */; };
+		FB0500022026110500000002 /* FlightStoragePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0500012026110500000002 /* FlightStoragePlugin.swift */; };
+		FB0500022026110500000003 /* FlightStoreRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0500012026110500000003 /* FlightStoreRecovery.swift */; };
+		FB0500022026110500000004 /* FlightRescueExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0500012026110500000004 /* FlightRescueExport.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -30,6 +36,12 @@
 		50B271D01FEDC1A000F3C39B /* public */ = {isa = PBXFileReference; lastKnownFileType = folder; path = public; sourceTree = "<group>"; };
 		54A100002DEB000100000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		958DCC722DB07C7200EA8C5F /* debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = debug.xcconfig; path = ../debug.xcconfig; sourceTree = SOURCE_ROOT; };
+		FA2400012026102400000001 /* FlightBackupPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlightBackupPlugin.swift; sourceTree = "<group>"; };
+		FA2500012026102500000001 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
+		FB0500012026110500000001 /* FlightStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlightStore.swift; sourceTree = "<group>"; };
+		FB0500012026110500000002 /* FlightStoragePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlightStoragePlugin.swift; sourceTree = "<group>"; };
+		FB0500012026110500000003 /* FlightStoreRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlightStoreRecovery.swift; sourceTree = "<group>"; };
+		FB0500012026110500000004 /* FlightRescueExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlightRescueExport.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -66,6 +78,12 @@
 			children = (
 				50379B222058CBB4000EE86E /* capacitor.config.json */,
 				504EC3071FED79650016851F /* AppDelegate.swift */,
+				FA2500012026102500000001 /* SceneDelegate.swift */,
+				FA2400012026102400000001 /* FlightBackupPlugin.swift */,
+				FB0500012026110500000002 /* FlightStoragePlugin.swift */,
+				FB0500012026110500000001 /* FlightStore.swift */,
+				FB0500012026110500000004 /* FlightRescueExport.swift */,
+				FB0500012026110500000003 /* FlightStoreRecovery.swift */,
 				504EC30B1FED79650016851F /* Main.storyboard */,
 				504EC30E1FED79650016851F /* Assets.xcassets */,
 				504EC3101FED79650016851F /* LaunchScreen.storyboard */,
@@ -160,6 +178,12 @@
 			buildActionMask = 2147483647;
 			files = (
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
+				FA2500022026102500000002 /* SceneDelegate.swift in Sources */,
+				FA2400022026102400000002 /* FlightBackupPlugin.swift in Sources */,
+				FB0500022026110500000002 /* FlightStoragePlugin.swift in Sources */,
+				FB0500022026110500000001 /* FlightStore.swift in Sources */,
+				FB0500022026110500000004 /* FlightRescueExport.swift in Sources */,
+				FB0500022026110500000003 /* FlightStoreRecovery.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -300,7 +324,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = G6G6AGF8SA;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
@@ -308,7 +332,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.2.2;
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-D\" \"COCOAPODS\" \"-DDEBUG\"";
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiazhiyuan.flightrecorder;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -327,7 +351,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = G6G6AGF8SA;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
@@ -335,7 +359,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.2.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.xiazhiyuan.flightrecorder;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

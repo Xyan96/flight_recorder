@@ -9,7 +9,7 @@
     <link rel="manifest" href="manifest.json">
     <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
     <link rel="icon" type="image/png" sizes="512x512" href="icon-512.png">
-    <link rel="stylesheet" href="styles.css?v=64">
+    <link rel="stylesheet" href="styles.css?v=1.2.2-b18">
   </head>
   <body>
     <main class="app-shell">
@@ -30,6 +30,11 @@
         <button id="openArchive" type="button">记录夹</button>
       </nav>
 
+      <div id="storageStatus" class="storage-status" role="status" aria-live="polite">
+        <span id="storageStatusText">正在打开本机记录…</span>
+        <button id="retryStorage" type="button" hidden>重试保存</button>
+      </div>
+
       <section id="archivePanel" class="archive-panel" hidden="">
         <div class="archive-dialog">
           <header>
@@ -40,7 +45,8 @@
           </header>
           <div class="archive-tools">
             <button id="exportLocalRecords" type="button">导出备份</button>
-            <label class="import-local-records">导入备份<input id="importLocalRecords" type="file" accept="application/json,.json"></label>
+            <button id="importNativeBackup" type="button" hidden>导入备份</button>
+            <label id="importWebBackup" class="import-local-records">导入备份<input id="importLocalRecords" type="file" accept="application/json,.json"></label>
           </div>
           <div class="archive-search">
             <label class="archive-field">日期<input id="archiveDate" type="date"></label>
@@ -111,7 +117,21 @@
       </article>
     </template>
 
-    <script src="app.js?v=64"></script>
+    <dialog id="handwritingEditor" class="handwriting-dialog" aria-labelledby="handwritingTitle">
+      <header class="handwriting-header">
+        <h2 id="handwritingTitle"></h2>
+        <button id="collapseHandwriting" type="button" autofocus>保存并收起 ↙</button>
+      </header>
+      <div class="handwriting-tools">
+        <button id="undoHandwriting" type="button">↶ 撤销</button>
+        <button id="clearHandwriting" type="button">清空笔迹</button>
+      </div>
+      <canvas id="handwritingCanvas" width="1200" height="360" role="img" aria-label="手写画布"></canvas>
+      <p id="handwritingStatus" role="alert"></p>
+    </dialog>
+    <script src="storage.js?v=1.2.2-b18"></script>
+    <script src="handwriting.js?v=1.2.2-b18"></script>
+    <script src="app.js?v=1.2.2-b18"></script>
   
 
 </body></html>

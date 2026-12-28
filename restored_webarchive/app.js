@@ -11,9 +11,89 @@ const LOCAL_ONLY_MODE =
   ["capacitor:", "ionic:", "file:"].includes(window.location.protocol) ||
   Boolean(window.Capacitor?.isNativePlatform?.());
 const SMOKE_TEST_MODE = new URLSearchParams(window.location.search).get("smoke") === "1";
+const UPGRADE_BACKUP_KEY = "flight-log-upgrade-backup-v1.1";
+const PRESERVED_KEYS = [STORAGE_KEY, RECORD_ARCHIVE_KEY, PENDING_RECORD_ARCHIVE_KEY, CUSTOM_LICENSE_KEY, CUSTOM_LICENSE_SYNC_KEY, THEME_KEY];
+let storage = null;
+let lastSavedContentSignature = null;
+let explicitSaveBusy = false;
+let editingBlocks = 0;
+let blockedControls = [];
+let localRecordReferences = new Map();
+let localReferenceCounter = 0;
+let loadedLocalRecordSignature = null;
+const savedLocalRecordSignatures = new WeakMap();
+let upgradeBackupReady = false;
+let dataProtectionMessage = "";
+let storedDataInvalid = false;
+const plainObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function protectExistingData(backupOnly = false) {
+  if (!backupOnly) storedDataInvalid = true;
+  dataProtectionMessage = storage?.startupError ? "本机记录处于只读保护。页面仅显示可读取部分，请导出救援文件并保留原应用。" : "原数据已保留，暂不覆盖保存。请先导出备份，并检查本机存储空间或联系支持。";
+}
+
+function ensureUpgradeBackup() {
+  if (upgradeBackupReady) return;
+  try {
+    const prior = storage.getItem(UPGRADE_BACKUP_KEY);
+    if (prior !== null) {
+      const backup = JSON.parse(prior);
+      if (backup.version !== 1 || !plainObject(backup.storage) ||
+          !PRESERVED_KEYS.every(key => Object.prototype.hasOwnProperty.call(backup.storage, key) &&
+            (backup.storage[key] === null || typeof backup.storage[key] === "string"))) throw new Error("invalid recovery copy");
+    } else {
+      const backup = JSON.stringify({ version: 1, createdAt: new Date().toISOString(),
+        storage: Object.fromEntries(PRESERVED_KEYS.map(key => [key, storage.getItem(key)])) });
+      storage.setItem(UPGRADE_BACKUP_KEY, backup);
+      if (storage.getItem(UPGRADE_BACKUP_KEY) !== backup) throw new Error("recovery copy not retained");
+    }
+    upgradeBackupReady = true;
+    if (!storedDataInvalid) dataProtectionMessage = "";
+  } catch (error) { protectExistingData(true); throw error; }
+}
+
+function writeProtectedData(key, value) {
+  ensureUpgradeBackup();
+  if (dataProtectionMessage) throw new Error(dataProtectionMessage);
+  storage.setItem(key, value);
+}
+
+function readPreservedJson(key, fallback, accepts) {
+  try {
+    const raw = storage.getItem(key);
+    if (raw === null) return fallback;
+    const value = JSON.parse(raw);
+    if (!accepts(value)) throw new Error("unsupported stored data");
+    return value;
+  } catch { protectExistingData(); return fallback; }
+}
+
+function normalizeStoredState(data) {
+  if (!plainObject(data)) throw new Error("unsupported record state");
+  const validateInputs = fields => {
+    for (const [key, value] of Object.entries(fields || {})) {
+      const match = key.match(/^(utc-time|vhf-rest|vhf-display|comm-note|check-time|oil-l|oil-r|used-fuel|onboard-fuel|wind-dir|wind-speed|wind|total-fuel|takeoff-copy|fuel-diff)-(\d+)$/);
+      const rowField = match && Number(match[2]) < (["utc-time", "vhf-rest", "vhf-display", "comm-note"].includes(match[1]) ? COMM_ROWS : CHECK_ROWS);
+      if ((COMMON_IDS.includes(key) || key === "todo" || rowField) && value !== null && typeof value === "object") {
+        throw new Error("记录中的已知输入字段包含无法显示的对象或数组，未覆盖原值。请保留原备份。 ");
+      }
+    }
+  };
+  if (Array.isArray(data.pages)) {
+    if (!data.pages.every(plainObject) || (data.common !== undefined && !plainObject(data.common))) throw new Error("unsupported pages");
+    validateInputs(data.common); data.pages.forEach(validateInputs);
+    return { ...data, common: { ...(data.common || {}) }, pages: data.pages.length ? data.pages.map(page => ({ ...page })) : [{}],
+      currentPage: Math.min(Math.max(Number.isInteger(data.currentPage) ? data.currentPage : 0, 0), Math.max(data.pages.length - 1, 0)) };
+  }
+  if (!plainObject(data.fields)) throw new Error("unsupported legacy state");
+  validateInputs(data.fields);
+  const fields = data.fields;
+  return { ...data, common: Object.fromEntries(COMMON_IDS.map(id => [id, fields[id] ?? ""])),
+    pages: [Object.fromEntries(Object.entries(fields).filter(([key]) => !COMMON_IDS.includes(key)))], currentPage: 0 };
+}
 const LOCAL_RECORD_SOURCE = LOCAL_ONLY_MODE ? "iPad" : "本机";
 const COMM_ROWS = 8;
-const CHECK_ROWS = 4;
+const CHECK_ROWS = 5;
 const FN_LENGTH = 8;
 const PHRASES = [
   { label: "RCD", value: "RCD" },
@@ -36,6 +116,7 @@ const NUMERIC_AFTER_PHRASES = new Set(["HD", "↑", "↓", "↰", "↱", "RWY", 
 const NO_SPACE_AFTER_PHRASES = new Set(["↑", "↓", "↰", "↱", "RWY"]);
 let stableAppViewportHeight = 0;
 let stableAppViewportWidth = 0;
+let refreshingPhraseKeyboard = false;
 
 function isKeyboardViewportResize() {
   const viewport = window.visualViewport;
@@ -46,6 +127,7 @@ function isKeyboardViewportResize() {
 }
 
 function updateAppViewportHeight({ reset = false } = {}) {
+  if (refreshingPhraseKeyboard) return;
   const viewport = window.visualViewport;
   const width = window.innerWidth || document.documentElement.clientWidth || viewport?.width || 0;
   const height = window.innerHeight || document.documentElement.clientHeight || viewport?.height || 0;
@@ -406,7 +488,7 @@ function insertAtCursor(textarea, text, options = {}) {
   const next = `${textarea.value.slice(0, start)}${prefix}${text}${suffix}${textarea.value.slice(end)}`;
   textarea.value = next;
   const caret = start + prefix.length + text.length + suffix.length;
-  textarea.focus();
+  if (document.activeElement !== textarea) textarea.focus({ preventScroll: true });
   textarea.setSelectionRange(caret, caret);
 }
 
@@ -444,6 +526,7 @@ function hideQuickPhraseDock({ clearActive = true } = {}) {
 }
 
 function syncQuickPhraseDockWithKeyboard() {
+  if (refreshingPhraseKeyboard) return;
   if (!activeCommNote || document.activeElement !== activeCommNote) {
     hideQuickPhraseDock();
     return;
@@ -478,11 +561,9 @@ function setPhraseKeyboardHint(textarea, mode) {
   textarea.dataset.phraseKeyboardHint = mode;
 }
 
-function activatePhraseButton(button) {
-  const note = activeCommNote;
+function activatePhraseButton(button, note = activeCommNote) {
   const phrase = button.dataset.phrase;
-  if (!note || !document.contains(note)) {
-    hideQuickPhraseDock();
+  if (!note || note.readOnly || !document.contains(note) || note !== activeCommNote || document.activeElement !== note) {
     return;
   }
   stampRow(note);
@@ -498,15 +579,23 @@ function activatePhraseButton(button) {
 }
 
 function refreshKeyboardHint(textarea) {
-  if (document.activeElement !== textarea) {
-    textarea.focus();
-    return;
+  if (document.activeElement !== textarea) return;
+  const start = textarea.selectionStart;
+  const end = textarea.selectionEnd;
+  // Keep the keyboard refresh inside this gesture. A queued focus can steal a
+  // later row selection, and viewport events during blur must not clear its owner.
+  refreshingPhraseKeyboard = true;
+  try {
+    textarea.blur();
+    textarea.focus({ preventScroll: true });
+    textarea.setSelectionRange(start, end);
+  } finally {
+    refreshingPhraseKeyboard = false;
   }
-  textarea.blur();
-  requestAnimationFrame(() => textarea.focus());
 }
 
 function preferUppercaseKeyboard(textarea, refresh = false) {
+  const changed = textarea.inputMode !== "text";
   textarea.inputMode = "text";
   textarea.setAttribute("inputmode", "text");
   textarea.removeAttribute("pattern");
@@ -514,10 +603,11 @@ function preferUppercaseKeyboard(textarea, refresh = false) {
   textarea.setAttribute("autocapitalize", "characters");
   textarea.autocorrect = "off";
   textarea.spellcheck = false;
-  if (refresh) refreshKeyboardHint(textarea);
+  if (refresh && changed) refreshKeyboardHint(textarea);
 }
 
 function preferNumericKeyboard(textarea, refresh = false) {
+  const changed = textarea.inputMode !== "numeric";
   textarea.inputMode = "numeric";
   textarea.setAttribute("inputmode", "numeric");
   textarea.setAttribute("pattern", "[0-9]*");
@@ -525,7 +615,7 @@ function preferNumericKeyboard(textarea, refresh = false) {
   textarea.setAttribute("autocapitalize", "off");
   textarea.autocorrect = "off";
   textarea.spellcheck = false;
-  if (refresh) refreshKeyboardHint(textarea);
+  if (refresh && changed) refreshKeyboardHint(textarea);
 }
 
 function uppercaseLatinInput(textarea) {
@@ -567,7 +657,7 @@ function buildLicenseArchive(raw) {
 }
 
 const LICENSE_ARCHIVE = buildLicenseArchive(LICENSE_ARCHIVE_RAW);
-let customLicenseArchive = loadCustomLicenseArchive();
+let customLicenseArchive = {};
 let lastSavedFlightKey = "";
 let pendingSyncInFlight = false;
 let activeCommNote = null;
@@ -585,15 +675,18 @@ const COMMON_IDS = [
   "actualFuel",
 ];
 let appState = { common: {}, pages: [{}], currentPage: 0 };
+let handwriting = null;
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   $("#themeToggle").textContent = theme === "dark" ? "☀" : "☾";
-  localStorage.setItem(THEME_KEY, theme);
+  try { storage.setItem(THEME_KEY, theme); } catch (error) { storage.report(error); }
+  handwriting?.render();
 }
 
 function licenseForCaptain(name) {
   const normalized = normalizeName(name);
+  if (storage) customLicenseArchive = loadCustomLicenseArchive();
   return customLicenseArchive[normalized] || LICENSE_ARCHIVE[normalized] || "";
 }
 
@@ -603,11 +696,7 @@ function updateCaptainFn() {
 }
 
 function loadCustomLicenseArchive() {
-  try {
-    return JSON.parse(localStorage.getItem(CUSTOM_LICENSE_KEY) || "{}");
-  } catch {
-    return {};
-  }
+  return readPreservedJson(CUSTOM_LICENSE_KEY, {}, plainObject);
 }
 
 async function loadRemoteLicenseArchive() {
@@ -617,8 +706,8 @@ async function loadRemoteLicenseArchive() {
     if (!response.ok) return;
     const remote = await response.json();
     if (!remote || typeof remote !== "object" || Array.isArray(remote)) return;
-    customLicenseArchive = { ...remote, ...customLicenseArchive };
-    localStorage.setItem(CUSTOM_LICENSE_KEY, JSON.stringify(customLicenseArchive));
+    customLicenseArchive = { ...remote, ...loadCustomLicenseArchive() };
+    writeProtectedData(CUSTOM_LICENSE_KEY, JSON.stringify(customLicenseArchive));
   } catch {
     // File:// or offline use keeps working with the local archive.
   }
@@ -629,9 +718,12 @@ function persistCustomLicense(name, code) {
   const normalizedCode = normalizeFn(code);
   if (!normalizedName || !normalizedCode || LICENSE_ARCHIVE[normalizedName]) return;
   if (/^0+$/.test(normalizedCode)) return;
+  // A lost import receipt can leave the RAM mirror behind the recoverable
+  // cache. Always merge from that cache before writing the whole dictionary.
+  customLicenseArchive = loadCustomLicenseArchive();
   if (customLicenseArchive[normalizedName] === normalizedCode) return;
   customLicenseArchive = { ...customLicenseArchive, [normalizedName]: normalizedCode };
-  localStorage.setItem(CUSTOM_LICENSE_KEY, JSON.stringify(customLicenseArchive));
+  writeProtectedData(CUSTOM_LICENSE_KEY, JSON.stringify(customLicenseArchive));
   syncCustomLicenseArchive();
 }
 
@@ -646,7 +738,7 @@ async function syncCustomLicenseArchive() {
       body: JSON.stringify(customLicenseArchive, null, 2),
       keepalive: true,
     });
-    localStorage.setItem(CUSTOM_LICENSE_SYNC_KEY, new Date().toISOString());
+    writeProtectedData(CUSTOM_LICENSE_SYNC_KEY, new Date().toISOString());
   } catch {
     // No server endpoint is required for local use; keep the latest copy locally.
   }
@@ -743,7 +835,7 @@ function recalculate() {
 }
 
 function storableFields() {
-  return $$("input, textarea, output[data-save]");
+  return $$("input, textarea, output[data-save]").filter(el => !el.closest("#archivePanel, #handwritingEditor"));
 }
 
 function commonFields() {
@@ -775,8 +867,8 @@ function applyFields(elements, fields) {
 }
 
 function syncStateFromDom() {
-  appState.common = collectFields(commonFields());
-  appState.pages[appState.currentPage] = collectFields(pageFields());
+  appState.common = { ...appState.common, ...collectFields(commonFields()) };
+  appState.pages[appState.currentPage] = { ...appState.pages[appState.currentPage], ...collectFields(pageFields()) };
 }
 
 function pathFor(el) {
@@ -788,7 +880,69 @@ function pathFor(el) {
 
 function save() {
   syncStateFromDom();
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+  try { writeProtectedData(STORAGE_KEY, JSON.stringify(appState)); }
+  catch (error) { storage.report(error); return Promise.resolve(false); }
+  return storage.flush().then(() => true, error => { storage.report(error); return false; });
+}
+
+function captureCurrentState() {
+  const snapshot = JSON.parse(JSON.stringify(appState));
+  snapshot.common = { ...snapshot.common, ...collectFields(commonFields()) };
+  snapshot.pages[snapshot.currentPage] = { ...snapshot.pages[snapshot.currentPage], ...collectFields(pageFields()) };
+  return snapshot;
+}
+
+function contentSignature(state) {
+  const transient = new Set(["currentPage", "savedFlightKey", "archiveDate", "archiveFlightNo", "importLocalRecords"]);
+  const canonical = value => Array.isArray(value) ? value.map(canonical) : plainObject(value)
+    ? Object.fromEntries(Object.keys(value).sort().filter(key => !transient.has(key) && value[key] !== "" && !/^(?:total-fuel|takeoff-copy|fuel-diff)-/.test(key)).map(key => [key, canonical(value[key])])) : value;
+  return JSON.stringify(canonical(state));
+}
+
+function hasDraftContent(state) {
+  if (Object.entries(state.common || {}).some(([key, value]) => key !== "dateUtc" && String(value ?? "").trim())) return true;
+  if ((state.pages || []).some(page => Object.entries(page).some(([key, value]) => !/^(?:total-fuel|takeoff-copy|fuel-diff)-/.test(key) && String(value ?? "").trim()))) return true;
+  return Boolean(state.handwriting?.pages?.some(page => Object.values(page || {}).some(cell => cell.strokes?.length)));
+}
+
+function preserveUnarchivedDraft(snapshot) {
+  const signature = contentSignature(snapshot), archive = localRecordArchive();
+  if (!hasDraftContent(snapshot) || archive.some(record => contentSignature(record.state) === signature)) return;
+  const common = snapshot.common || {}, savedAt = new Date().toISOString();
+  archive.unshift({ id: `recovered-draft-${savedAt}-${Math.random().toString(36).slice(2)}`, meta: { dateUtc: common.dateUtc || "", flightNo: flightNoDisplay(common), sector: flightSectorDisplay(common), savedAt, recoveredDraft: true }, state: snapshot });
+  writeLocalRecordArchive(archive);
+}
+
+async function withEditingBlocked(action) {
+  if (!editingBlocks) blockedControls = $$("main input, main textarea, main button").map(el => ({ el, disabled: el.disabled }));
+  editingBlocks++;
+  blockedControls.forEach(({ el }) => { el.disabled = true; });
+  try { return await action(); }
+  finally { if (!--editingBlocks) { blockedControls.forEach(({ el, disabled }) => { el.disabled = disabled; }); blockedControls = []; } updatePageControls(); }
+}
+
+function showStorageState(state) {
+  const banner = $("#storageStatus"), label = $("#storageStatusText"), retry = $("#retryStorage");
+  if (!banner || !label) return;
+  const message = !state.ready ? (state.displaySource === "webKitLegacy" ? "只读保护：页面显示旧备份，最新内容可能未读出。请保留原应用并导出救援文件。" : "本机记录处于只读保护，页面可能不完整。请保留原应用并导出救援文件。") : state.error ? (state.error.code === "STORE_UNCERTAIN" ? "保存状态待确认。请保留当前页面并导出恢复备份。" : "尚未保存：本机存储暂不可用。请保留当前页面并导出恢复备份。")
+    : "";
+  banner.dataset.state = state.error ? "error" : state.pending ? "pending" : "saved";
+  label.textContent = message; retry.hidden = !state.error || !state.ready;
+  // Keep the reserved status area stable; normal autosave is silent.
+  banner.style.visibility = message ? "visible" : "hidden";
+  const exportButton = $("#exportLocalRecords");
+  if (exportButton && !exportButton.disabled) exportButton.textContent = state.ready ? "导出本机备份" : "导出救援文件";
+  const editor = $("#handwritingStatus");
+  if (editor && $("#handwritingEditor")?.hasAttribute("open")) {
+    if (!state.ready || state.error) { editor.textContent = message; editor.dataset.storageMessage = "1"; }
+    else if (!state.pending && editor.dataset.storageMessage) { editor.textContent = ""; delete editor.dataset.storageMessage; }
+  }
+  if (storage && document.querySelectorAll(".comm-row").length) updatePageControls();
+}
+
+function persistenceFailure(error, action = "保存") {
+  storage.report(error);
+  notify(`${action}未确认完成。当前填写内容仍保留在页面中，请导出恢复备份后再重试。`);
 }
 
 function flightNoDisplay(common = appState.common) {
@@ -810,16 +964,24 @@ function recordFlightKey(recordOrMeta) {
   return `${date}|${flightNo}`;
 }
 
-function markCurrentFlightSaved(recordMeta = null) {
+function markCurrentFlightSaved(recordMeta = null, savedState = null) {
   lastSavedFlightKey = recordFlightKey(recordMeta) || currentFlightKey();
   appState.savedFlightKey = lastSavedFlightKey;
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+  lastSavedContentSignature = contentSignature(savedState || captureCurrentState());
+  writeProtectedData(STORAGE_KEY, JSON.stringify(appState));
   updatePageControls();
 }
 
 function canClearCurrentFlight() {
   const key = currentFlightKey();
-  return Boolean(key && (appState.savedFlightKey === key || lastSavedFlightKey === key));
+  // Flight numbers are optional when saving. An empty key is not evidence of
+  // an unsaved draft; the confirmed content signature and archive copy are.
+  if (explicitSaveBusy || editingBlocks || !storage || storage.state().pending || storage.state().error || key !== lastSavedFlightKey || !lastSavedContentSignature) return false;
+  const signature = contentSignature(captureCurrentState());
+  if (lastSavedContentSignature !== signature) return false;
+  // A deletion may have committed even when its bridge receipt was lost. The
+  // current archive, rather than an old RAM marker, must still protect clear.
+  return !LOCAL_ONLY_MODE || localRecordArchive().some(record => recordFlightKey(record) === key && contentSignature(record.state) === signature);
 }
 
 function flightSectorDisplay(common = appState.common) {
@@ -829,7 +991,7 @@ function flightSectorDisplay(common = appState.common) {
 }
 
 function flightRecordPayload() {
-  save();
+  syncStateFromDom();
   const common = appState.common || {};
   return {
     meta: {
@@ -839,28 +1001,22 @@ function flightRecordPayload() {
       aircraftNo: common.aircraftNo ? `B-${common.aircraftNo}` : "",
       captain: common.captain || "",
     },
-    state: appState,
+    state: JSON.parse(JSON.stringify(appState)),
   };
 }
 
 function localRecordArchive() {
-  try {
-    return JSON.parse(localStorage.getItem(RECORD_ARCHIVE_KEY) || "[]");
-  } catch {
-    return [];
-  }
+  return readPreservedJson(RECORD_ARCHIVE_KEY, [], value => Array.isArray(value) &&
+    value.every(record => plainObject(record) && plainObject(record.meta) && plainObject(record.state)));
 }
 
 function pendingRecordArchive() {
-  try {
-    return JSON.parse(localStorage.getItem(PENDING_RECORD_ARCHIVE_KEY) || "[]");
-  } catch {
-    return [];
-  }
+  return readPreservedJson(PENDING_RECORD_ARCHIVE_KEY, [], value => Array.isArray(value) &&
+    value.every(record => plainObject(record) && plainObject(record.meta) && plainObject(record.state)));
 }
 
 function writePendingRecordArchive(records) {
-  localStorage.setItem(PENDING_RECORD_ARCHIVE_KEY, JSON.stringify(records));
+  writeProtectedData(PENDING_RECORD_ARCHIVE_KEY, JSON.stringify(records));
 }
 
 function pendingRecordsToSync() {
@@ -874,10 +1030,34 @@ function pendingRecordsToSync() {
 
 function clearPendingStateForLocalMode() {
   if (!LOCAL_ONLY_MODE) return;
-  if (pendingRecordArchive().length) writePendingRecordArchive([]);
+  const pending = pendingRecordArchive();
   const archive = localRecordArchive();
-  if (!archive.some((record) => record.meta?.pending)) return;
-  writeLocalRecordArchive(archive.map((record) => ({ ...record, meta: { ...record.meta, pending: false } })));
+  if (dataProtectionMessage || !pending.length) return;
+  const key = pendingRecordKey;
+  const merged = [...archive], used = new Set(archive.map(key));
+  let changed = false;
+  pending.forEach((record, index) => {
+    const id = key(record);
+    if (merged.some(existing => (key(existing) === id || String(existing.id || "").startsWith(`${id}~recovered-`)) && pendingRecordSignature(existing) === pendingRecordSignature(record))) return;
+    let recoveredId = id, suffix = 0;
+    while (used.has(recoveredId)) recoveredId = `${id}~recovered-${index}-${++suffix}`;
+    used.add(recoveredId);
+    merged.push({ ...record, id: recoveredId, meta: { ...record.meta, pending: false, recoveredPending: true } });
+    changed = true;
+  });
+  // Keep the original queue as a recoverable copy; local-only mode never uploads it.
+  if (changed) writeLocalRecordArchive(merged);
+}
+
+function pendingRecordKey(record) {
+  return record.id || `${recordFlightKey(record)}|${record.meta.savedAt || ""}`;
+}
+
+function pendingRecordSignature(record) {
+  const { id, recoveredPending, ...rest } = record;
+  const { pending, recoveredPending: recoveryFlag, ...meta } = rest.meta;
+  const canonical = value => Array.isArray(value) ? value.map(canonical) : plainObject(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+  return JSON.stringify(canonical({ ...rest, meta }));
 }
 
 function sortRecordsNewestFirst(records) {
@@ -885,14 +1065,34 @@ function sortRecordsNewestFirst(records) {
 }
 
 function localRecordsForSearch(date, flightNo) {
-  return localRecordArchive()
-    .map((record) => ({
+  const archive = localRecordArchive(), counts = new Map(), occurrences = new Map();
+  localRecordReferences.clear();
+  for (const record of archive) counts.set(record.id, (counts.get(record.id) || 0) + 1);
+  return archive
+    .map((record) => {
+      let localRef;
+      if (LOCAL_ONLY_MODE && (!record.id || counts.get(record.id) > 1)) {
+        const signature = JSON.stringify(record), occurrence = occurrences.get(signature) || 0;
+        occurrences.set(signature, occurrence + 1);
+        localRef = `local-record-ref-${++localReferenceCounter}`;
+        localRecordReferences.set(localRef, { signature, occurrence });
+      }
+      return {
       ...record.meta,
       id: record.id,
+      localRef,
       localOnly: true,
       pending: LOCAL_ONLY_MODE ? false : Boolean(record.meta?.pending),
-    }))
+    }; })
     .filter((record) => (!date || record.dateUtc === date) && (!flightNo || record.flightNo === `CA${flightNo}`));
+}
+
+function resolveLocalRecord(id, archive = localRecordArchive()) {
+  const reference = localRecordReferences.get(id);
+  if (!reference) { const index = archive.findIndex(record => record.id === id); return index < 0 ? null : { record: archive[index], index }; }
+  let occurrence = 0;
+  for (let index = 0; index < archive.length; index++) if (JSON.stringify(archive[index]) === reference.signature && occurrence++ === reference.occurrence) return { record: archive[index], index };
+  return null;
 }
 
 async function listFlightRecords() {
@@ -911,118 +1111,302 @@ async function listFlightRecords() {
 }
 
 function writeLocalRecordArchive(records) {
-  localStorage.setItem(RECORD_ARCHIVE_KEY, JSON.stringify(sortRecordsNewestFirst(records)));
+  writeProtectedData(RECORD_ARCHIVE_KEY, JSON.stringify(sortRecordsNewestFirst(records)));
 }
 
-function exportLocalRecords() {
-  const payload = {
-    version: 1,
-    exportedAt: new Date().toISOString(),
-    records: localRecordArchive(),
+async function exportLocalRecords() {
+  // Freeze all RAM pages and the current DOM before any native picker can end
+  // editing. Persisted and pending values are kept as distinct recovery copies.
+  const liveDraft = captureCurrentState();
+  const persistedValues = storage.persistedSnapshot(), pendingValues = storage.snapshot();
+  const button = $("#exportLocalRecords");
+  if (button.disabled) return;
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = "正在准备备份…";
+  let url = null;
+  try {
+    const rescue = Boolean(storage.startupError);
+    // Freeze RAM first; refreshing disk evidence must not replace live input.
+    const capturedAt = new Date().toISOString();
+    const recoveryEvidence = rescue ? await storage.refreshRecovery() : null;
+    const rawRecovery = persistedValues[UPGRADE_BACKUP_KEY] ?? null;
+    let recovery = null;
+    try { recovery = rawRecovery === null ? null : JSON.parse(rawRecovery); } catch { /* Kept verbatim below. */ }
+    const payload = rescue ? {
+      version: 3, kind: "flight-log-rescue", exportedAt: new Date().toISOString(),
+      automaticRestoreVerified: false, completeness: "not-guaranteed",
+      reason: { code: storage.startupError.code || "STORE_OPEN_FAILED" },
+      sources: {
+        currentProjection: { description: "仅含捕获中可无歧义读取的已知字符串或NULL键；缺键不等于NULL", storage: persistedValues },
+        sessionProjection: { displaySource: storage.state().displaySource, storage: pendingValues },
+        webKitLegacy: storage.webKitLegacySnapshot(),
+        liveDraft: { capturedAt, state: liveDraft },
+        recoveryEvidence,
+      },
+    } : {
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      records: (() => { try { const value = JSON.parse(persistedValues[RECORD_ARCHIVE_KEY] || "[]"); return Array.isArray(value) ? value : []; } catch { return []; } })(),
+      storageSnapshot: { version: 1, storage: Object.fromEntries(PRESERVED_KEYS.map(key => [key, persistedValues[key] ?? null])) },
+      ...(PRESERVED_KEYS.some(key => (persistedValues[key] ?? null) !== (pendingValues[key] ?? null)) ? { pendingStorageSnapshot: { version: 1, storage: Object.fromEntries(PRESERVED_KEYS.map(key => [key, pendingValues[key] ?? null])) } } : {}),
+      liveDraftSnapshot: { version: 1, capturedAt: new Date().toISOString(), state: liveDraft },
+      legacyStorageSnapshot: { version: 1, storage: storage.legacySnapshot() },
+      upgradeRecovery: recovery,
+      ...(rawRecovery !== null && recovery === null ? { unrecognizedUpgradeRecovery: rawRecovery } : {}),
+    };
+    const data = JSON.stringify(payload, null, 2);
+    const filename = `${rescue ? "flight-log-rescue" : "flight-log-local-records"}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    const cap = window.Capacitor;
+    if (cap?.isNativePlatform?.()) {
+      const plugin = cap.Plugins?.FlightBackup;
+      const method = rescue ? "exportRescue" : "exportBackup";
+      if (!cap.isPluginAvailable?.("FlightBackup") || typeof plugin?.[method] !== "function") {
+        throw new Error("当前安装包无法显示文件保存窗口，请保留原记录并联系支持。");
+      }
+      const result = await plugin[method]({ data, filename, ...(rescue ? { captureIDs: recoveryEvidence?.captureIDs || [] } : {}) });
+      if (result.status === "cancelled") {
+        notify("已取消导出，原记录未改动。");
+      } else if (result.status === "saved") {
+        notify(rescue ? "救援文件已导出，包含可读取原值和当前页面草稿。完整性与自动恢复尚未验证，请保留原文件、原应用和截图。" : `恢复备份已导出，包含 ${payload.records.length} 条已落盘记录和当前填写草稿。请保留原文件。`);
+      } else throw new Error("尚未确认文件已保存，请重试并选择保存位置。");
+    } else {
+      url = URL.createObjectURL(new Blob([data], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url; link.download = filename;
+      document.body.append(link); link.click(); link.remove();
+      notify("已开始下载备份，请在下载记录中确认 JSON 文件已保存。");
+    }
+  } catch (error) {
+    notify(`导出失败：${error?.message || "无法创建或保存文件，请重试。"} 原记录未改动。`);
+  } finally {
+    if (url) setTimeout(() => URL.revokeObjectURL(url), 60000);
+    button.disabled = false;
+    button.textContent = label;
+  }
+}
+
+function parseBackupForImport(text) {
+  if (typeof text !== "string" || text.length > 64 * 1024 * 1024 || new TextEncoder().encode(text).length > 64 * 1024 * 1024) throw new Error("文件超过64 MiB，未导入任何记录。请保留原文件并在电脑离线检查。");
+  const payload = JSON.parse(text);
+  if (payload?.version === 3 || payload?.kind === "flight-log-rescue") throw new Error("这是救援文件，不能直接合并导入。请保留原文件并在电脑离线核验、提取可恢复数据。");
+  if (!Array.isArray(payload) && (!plainObject(payload) || ![1, 2].includes(payload.version))) throw new Error("备份版本或格式不受支持。");
+  const records = Array.isArray(payload) ? payload : payload.records;
+  if (!Array.isArray(records)) throw new Error("缺少备份记录。");
+  const incoming = [];
+  const validRecord = record => {
+    if (!plainObject(record) || !plainObject(record.meta) || !plainObject(record.state) || (record.id !== undefined && typeof record.id !== "string")) throw new Error("备份含有无法识别的记录，未导入任何记录。");
+    normalizeStoredState(record.state);
   };
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
-  link.download = `flight-log-local-records-${new Date().toISOString().slice(0, 10)}.json`;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  let licenses = null;
+  const draftCopies = new Set();
+  const canonical = value => Array.isArray(value) ? value.map(canonical) : plainObject(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+  const sourceCounts = new Map();
+  const appendRecordSource = records => {
+    const counts = new Map();
+    for (const record of records) {
+      let value = record;
+      if (plainObject(record) && plainObject(record.meta)) {
+        const { recoveredPending, ...rest } = record;
+        const { pending, recoveredPending: recoveryFlag, ...meta } = record.meta;
+        value = { ...rest, meta };
+      }
+      const signature = JSON.stringify(canonical(value));
+      const count = (counts.get(signature) || 0) + 1;
+      counts.set(signature, count);
+      if (count > (sourceCounts.get(signature) || 0)) incoming.push(record);
+    }
+    for (const [signature, count] of counts) sourceCounts.set(signature, Math.max(count, sourceCounts.get(signature) || 0));
+  };
+  // Overlapping snapshots contain the same archive. Preserve intentional
+  // duplicate entries within a source, but do not duplicate its copies.
+  appendRecordSource(records);
+  const appendDraft = (draft, label, capturedAt) => {
+    const normalized = normalizeStoredState(draft), signature = JSON.stringify(canonical(draft));
+    if (draftCopies.has(signature)) return;
+    draftCopies.add(signature);
+    const common = normalized.common;
+    incoming.push({ id: `backup-draft-${payload.exportedAt || capturedAt || "legacy"}-${label}`,
+      meta: { dateUtc: common.dateUtc || "", flightNo: flightNoDisplay(common), sector: flightSectorDisplay(common),
+        aircraftNo: common.aircraftNo ? `B-${common.aircraftNo}` : "", captain: common.captain || "", savedAt: payload.exportedAt || capturedAt || "", recoveredDraft: true }, state: draft });
+  };
+  // The current snapshot takes priority. A legacy recovery checkpoint is read
+  // only after validating it; raw corrupt/unknown data is never written back.
+  const snapshot = payload.storageSnapshot || payload.upgradeRecovery;
+  const snapshots = [snapshot, ...(payload.version === 2 && payload.pendingStorageSnapshot ? [payload.pendingStorageSnapshot] : [])].filter(Boolean);
+  for (const [snapshotIndex, snapshot] of snapshots.entries()) {
+    if (snapshot.version !== 1 || !plainObject(snapshot.storage) || !PRESERVED_KEYS.every(key =>
+      Object.prototype.hasOwnProperty.call(snapshot.storage, key) && (snapshot.storage[key] === null || typeof snapshot.storage[key] === "string"))) {
+      throw new Error("恢复副本结构不受支持，请保留原文件并联系支持。");
+    }
+    const raw = snapshot.storage;
+    const decode = key => raw[key] === null ? null : JSON.parse(raw[key]);
+    for (const key of [RECORD_ARCHIVE_KEY, PENDING_RECORD_ARCHIVE_KEY]) {
+      const records = decode(key);
+      if (records !== null && !Array.isArray(records)) throw new Error("恢复副本含有无法识别的记录列表，请保留原文件并联系支持。");
+      if (records) appendRecordSource(key === PENDING_RECORD_ARCHIVE_KEY ? records.map(record => ({ ...record, meta: { ...record.meta, recoveredPending: true } })) : records);
+    }
+    const draft = decode(STORAGE_KEY);
+    if (draft !== null) appendDraft(draft, snapshotIndex ? "pending" : "stored", snapshot.createdAt);
+    const nextLicenses = decode(CUSTOM_LICENSE_KEY);
+    if (nextLicenses !== null && !plainObject(nextLicenses)) throw new Error("备份中的本地机长档案格式不受支持。");
+    if (nextLicenses !== null) licenses = { ...licenses, ...nextLicenses };
+  }
+  if (payload.version === 2 && payload.liveDraftSnapshot) {
+    if (payload.liveDraftSnapshot.version !== 1 || !plainObject(payload.liveDraftSnapshot.state)) throw new Error("当前草稿副本格式不受支持。");
+    appendDraft(payload.liveDraftSnapshot.state, "live", payload.liveDraftSnapshot.capturedAt);
+  }
+  incoming.forEach(validRecord);
+  if (!incoming.length && snapshot && !payload.storageSnapshot) throw new Error("恢复副本没有可自动恢复的记录，请保留原文件并联系支持。");
+  return { incoming, licenses };
+}
+
+async function importBackupText(text) {
+  const { incoming, licenses } = parseBackupForImport(text);
+  if (dataProtectionMessage) throw new Error(dataProtectionMessage);
+  let conflicts = 0, added = 0, nextLicenses;
+  await withEditingBlocked(async () => {
+    await storage.atomic(() => {
+      const existing = localRecordArchive();
+      const merged = new Map();
+      existing.forEach((record, index) => {
+        const base = record.id || `${recordFlightKey(record)}|${record.meta?.savedAt || ""}`;
+        let key = base, suffix = 0;
+        while (merged.has(key)) key = `${base}~existing-${index}-${++suffix}`;
+        merged.set(key, record);
+      });
+      const canonical = value => Array.isArray(value) ? value.map(canonical) : plainObject(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+      const comparable = record => { const { recoveredPending, ...meta } = record.meta; return JSON.stringify(canonical({ ...record, id: "", meta: { ...meta, pending: !LOCAL_ONLY_MODE && Boolean(meta.pending) } })); };
+      const consumed = new Set();
+      incoming.forEach((record, index) => {
+        const originalId = record.id || `${record.meta.dateUtc}-${record.meta.flightNo}-${record.meta.savedAt || index}.json`;
+        const item = { ...record, id: originalId, meta: { ...record.meta, pending: !LOCAL_ONLY_MODE && Boolean(record.meta.pending) } };
+        const equivalent = candidate => (candidate.id === originalId || String(candidate.id || "").startsWith(`${originalId}~import-`)) && comparable(candidate) === comparable(item);
+        const match = [...merged].find(([key, candidate]) => !consumed.has(key) && equivalent(candidate));
+        if (match) { consumed.add(match[0]); return; }
+        let id = originalId, suffix = 1;
+        if (merged.has(id)) { conflicts++; while (merged.has(id)) id = `${originalId}~import-${suffix++}`; }
+        merged.set(id, { ...item, id }); consumed.add(id); added++;
+      });
+      const currentLicenses = loadCustomLicenseArchive();
+      nextLicenses = licenses ? { ...licenses, ...currentLicenses } : currentLicenses;
+      ensureUpgradeBackup(); writeLocalRecordArchive([...merged.values()]);
+      if (licenses) writeProtectedData(CUSTOM_LICENSE_KEY, JSON.stringify(nextLicenses));
+    });
+    customLicenseArchive = nextLicenses;
+  });
+  await listFlightRecords();
+  notify(`备份已合并，新增 ${added} 条记录${conflicts ? `，${conflicts} 条同名差异已分别保留` : ""}。草稿可从记录夹载入，当前填写内容未替换。`);
 }
 
 async function importLocalRecords(file) {
   if (!file) return;
+  try { if (file.size > 64 * 1024 * 1024) throw new Error("文件超过64 MiB，未导入任何记录。请保留原文件并在电脑离线检查。"); await importBackupText(await file.text()); }
+  catch (error) { notify(`导入失败：${error?.message || "文件格式不正确。"} 原记录已保留。`); }
+  finally { $("#importLocalRecords").value = ""; }
+}
+
+async function importNativeBackup() {
+  const button = $("#importNativeBackup");
+  if (button.disabled) return;
+  button.disabled = true;
   try {
-    const payload = JSON.parse(await file.text());
-    const incoming = Array.isArray(payload) ? payload : payload.records;
-    if (!Array.isArray(incoming)) throw new Error("invalid file");
-    const merged = new Map(localRecordArchive().map((record) => [record.id || `${recordFlightKey(record)}|${record.meta?.savedAt || ""}`, record]));
-    incoming.forEach((record) => {
-      if (!record?.state || !record?.meta) return;
-      const id = record.id || `${record.meta.dateUtc}-${record.meta.flightNo}-${record.meta.savedAt || Date.now()}.json`;
-      merged.set(id, { ...record, id, meta: { ...record.meta, pending: !LOCAL_ONLY_MODE && Boolean(record.meta.pending) } });
-    });
-    writeLocalRecordArchive([...merged.values()]);
-    listFlightRecords();
-    notify(LOCAL_ONLY_MODE ? "备份记录已导入。" : "本机记录已导入。请载入需要的记录后点击保存上传。");
-  } catch {
-    notify("导入失败：文件格式不正确。");
-  } finally {
-    $("#importLocalRecords").value = "";
-  }
+    const cap = window.Capacitor;
+    const plugin = cap?.Plugins?.FlightBackup;
+    if (!cap?.isPluginAvailable?.("FlightBackup") || typeof plugin?.importBackup !== "function") throw new Error("当前安装包无法显示文件选择窗口。");
+    const result = await plugin.importBackup();
+    if (result.status === "cancelled") notify("已取消导入，原记录未改动。");
+    else if (result.status === "selected" && typeof result.data === "string") await importBackupText(result.data);
+    else throw new Error("尚未读取到备份文件，请重试。");
+  } catch (error) { notify(`导入失败：${error?.message || "无法读取备份。"} 原记录已保留。`); }
+  finally { button.disabled = false; }
 }
 
 function saveLocalRecord(record, pending = false) {
   const key = recordFlightKey(record);
-  const archive = localRecordArchive().filter((item) => !key || recordFlightKey(item) !== key);
+  const existing = localRecordArchive();
+  let previousIndex = key && loadedLocalRecordSignature ? existing.findIndex(item => recordFlightKey(item) === key && JSON.stringify(item) === loadedLocalRecordSignature) : -1;
+  if (previousIndex < 0 && key && !loadedLocalRecordSignature) {
+    const candidates = existing.map((item, index) => ({ item, index })).filter(({ item }) => recordFlightKey(item) === key);
+    const exact = candidates.filter(({ item }) => contentSignature(item.state) === contentSignature(record.state));
+    if (exact.length === 1) previousIndex = exact[0].index;
+    else if (candidates.length === 1 && !isRecoveredRecord(candidates[0].item)) previousIndex = candidates[0].index;
+    // After a restart, an edited draft may have several possible source
+    // records. Preserve them all and create a new entry instead of guessing.
+  }
+  const previous = existing[previousIndex];
+  // Some legacy archives contain multiple entries for one flight. Replace only
+  // the selected entry; deduplicating by flight key would discard the others.
+  const archive = existing.filter((item, index) => index !== previousIndex);
   const savedAt = new Date().toISOString();
   const shouldMarkPending = !LOCAL_ONLY_MODE && pending;
   const item = {
+    ...previous,
     ...record,
-    meta: { ...record.meta, savedAt, pending: shouldMarkPending },
+    meta: { ...previous?.meta, ...record.meta, savedAt, pending: shouldMarkPending },
     id: `${record.meta.dateUtc}-${record.meta.flightNo}-${savedAt}.json`,
   };
   archive.unshift(item);
   writeLocalRecordArchive(archive);
+  savedLocalRecordSignatures.set(item.meta, JSON.stringify(item));
   if (shouldMarkPending) {
-    const pendingArchive = pendingRecordArchive().filter((record) => !key || recordFlightKey(record) !== key);
+    const pendingArchive = pendingRecordArchive().filter((record) => isRecoveredRecord(record) || !key || recordFlightKey(record) !== key);
     pendingArchive.unshift(item);
     writePendingRecordArchive(sortRecordsNewestFirst(pendingArchive));
-  } else {
+  } else if (!LOCAL_ONLY_MODE) {
     writePendingRecordArchive(pendingRecordArchive().filter((record) => !key || recordFlightKey(record) !== key));
   }
   return item.meta;
 }
 
 async function saveFlightRecord() {
+  if (explicitSaveBusy) return;
+  explicitSaveBusy = true;
+  const button = $("#saveRecord"); button.disabled = true;
   const record = flightRecordPayload();
-  if (LOCAL_ONLY_MODE) {
-    const meta = saveLocalRecord(record, false);
-    markCurrentFlightSaved(meta);
-    notify(`已保存到 iPad：${meta.dateUtc} ${meta.flightNo}`);
-    return { ok: true, record: meta, local: true };
-  }
+  const previousMarker = appState.savedFlightKey;
   try {
-    const response = await fetch(RECORDS_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(record),
-    });
-    if (!response.ok) throw new Error("save failed");
-    const data = await response.json();
-    markCurrentFlightSaved(data.record);
-    notify(`已保存：${data.record.dateUtc} ${data.record.flightNo}`);
-    return data;
-  } catch {
-    const meta = saveLocalRecord(record, true);
-    markCurrentFlightSaved(meta);
-    notify(`离线保存成功，联网后会自动上传：${meta.dateUtc} ${meta.flightNo}`);
-    return { ok: false, record: meta, pending: true };
+    if (LOCAL_ONLY_MODE) {
+      let meta;
+      await storage.atomic(() => {
+        meta = saveLocalRecord(record, false);
+        appState.savedFlightKey = recordFlightKey(meta);
+        writeProtectedData(STORAGE_KEY, JSON.stringify(appState));
+      });
+      lastSavedFlightKey = recordFlightKey(meta);
+      loadedLocalRecordSignature = savedLocalRecordSignatures.get(meta) || null;
+      lastSavedContentSignature = contentSignature(record.state);
+      notify(`已保存到 iPad：${meta.dateUtc} ${meta.flightNo}`);
+      return { ok: true, record: meta, local: true };
+    }
+    try {
+      const response = await fetch(RECORDS_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(record) });
+      if (!response.ok) throw new Error("save failed");
+      const data = await response.json(); markCurrentFlightSaved(data.record, record.state); await storage.flush(); notify("记录已保存"); return data;
+    } catch (error) {
+      let meta; await storage.atomic(() => { meta = saveLocalRecord(record, true); writeProtectedData(STORAGE_KEY, JSON.stringify(appState)); });
+      markCurrentFlightSaved(meta, record.state); await storage.flush(); notify("记录已保存在本机，联网后可上传。"); return { ok: false, record: meta, pending: true };
+    }
+  } catch (error) {
+    appState.savedFlightKey = previousMarker;
+    persistenceFailure(error); return { ok: false, confirmed: false };
   }
+  finally { explicitSaveBusy = false; button.disabled = false; updatePageControls(); }
 }
 
 async function saveFlightRecordSilently() {
   const record = flightRecordPayload();
   if (LOCAL_ONLY_MODE) {
-    const meta = saveLocalRecord(record, false);
-    markCurrentFlightSaved(meta);
-    return { ok: true, record: meta, local: true };
+    let meta; const previousMarker = appState.savedFlightKey;
+    try {
+      await storage.atomic(() => { meta = saveLocalRecord(record, false); appState.savedFlightKey = recordFlightKey(meta); writeProtectedData(STORAGE_KEY, JSON.stringify(appState)); });
+      lastSavedFlightKey = recordFlightKey(meta); loadedLocalRecordSignature = savedLocalRecordSignatures.get(meta) || null; lastSavedContentSignature = contentSignature(record.state); updatePageControls();
+      return { ok: true, record: meta, local: true };
+    } catch (error) { appState.savedFlightKey = previousMarker; throw error; }
   }
-  try {
-    const response = await fetch(RECORDS_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(record),
-    });
-    if (!response.ok) throw new Error("save failed");
-    const data = await response.json();
-    markCurrentFlightSaved(data.record);
-    return data;
-  } catch {
-    const meta = saveLocalRecord(record, true);
-    markCurrentFlightSaved(meta);
-    return { ok: false, record: meta, pending: true };
-  }
+  const result = await saveFlightRecord();
+  if (!result?.ok && !result?.pending) throw new Error("保存尚未确认");
+  return result;
 }
 
 async function syncPendingFlightRecords() {
@@ -1091,7 +1475,7 @@ async function uploadLocalRecord(id) {
     );
     writeLocalRecordArchive(archive);
     writePendingRecordArchive(pendingRecordArchive().filter((item) => item.id !== id));
-    markCurrentFlightSaved(data.record);
+    markCurrentFlightSaved(data.record, record.state);
     await searchFlightRecords();
     notify(`已上传：${data.record.dateUtc} ${data.record.flightNo}`);
   } catch {
@@ -1099,9 +1483,10 @@ async function uploadLocalRecord(id) {
   }
 }
 
-function retryPendingSync() {
+async function retryPendingSync() {
   if (LOCAL_ONLY_MODE) {
-    clearPendingStateForLocalMode();
+    try { await storage.atomic(() => clearPendingStateForLocalMode()); }
+    catch (error) { storage.report(error); }
     return;
   }
   syncCustomLicenseArchive();
@@ -1130,12 +1515,16 @@ async function searchFlightRecords() {
   }
 }
 
+function isRecoveredRecord(record) {
+  return Boolean(record.meta?.recoveredDraft || record.recoveredDraft || record.meta?.recoveredPending || record.recoveredPending || /^backup-draft-|~(?:import|recovered)-/.test(String(record.id || "")));
+}
+
 function renderArchiveResults(records, localOnly) {
   const root = $("#archiveResults");
   root.replaceChildren();
   const latest = new Map();
   for (const record of sortRecordsNewestFirst(records)) {
-    const key = recordFlightKey(record) || record.id;
+    const key = (LOCAL_ONLY_MODE || isRecoveredRecord(record)) ? record.localRef || record.id || recordFlightKey(record) : recordFlightKey(record) || record.id;
     const current = latest.get(key);
     if (!current) {
       latest.set(key, record);
@@ -1162,7 +1551,8 @@ function renderArchiveResults(records, localOnly) {
     const meta = document.createElement("div");
     meta.className = "archive-meta";
     const source = record.localOnly ? (record.pending ? "本机待上传" : LOCAL_RECORD_SOURCE) : "服务器";
-    meta.textContent = `${source} ${record.aircraftNo || ""} ${record.captain || ""} ${record.savedAt || ""}`.trim();
+    const recovered = record.recoveredDraft ? "恢复的草稿" : record.recoveredPending || /~(?:import|recovered)-/.test(String(record.id || "")) ? "恢复副本" : "";
+    meta.textContent = `${source} ${recovered} ${record.aircraftNo || ""} ${record.captain || ""} ${record.savedAt || ""}`.trim();
     text.append(title, meta);
     const actions = document.createElement("div");
     actions.className = "archive-item-actions";
@@ -1172,7 +1562,7 @@ function renderArchiveResults(records, localOnly) {
     deleteButton.className = "archive-delete";
     deleteButton.textContent = "删除";
     if (canDelete) {
-      deleteButton.dataset.deleteRecord = record.id;
+      deleteButton.dataset.deleteRecord = record.localRef || record.id;
     } else {
       deleteButton.disabled = true;
       deleteButton.title = "服务器记录不能在本机删除";
@@ -1180,7 +1570,7 @@ function renderArchiveResults(records, localOnly) {
     const loadButton = document.createElement("button");
     loadButton.type = "button";
     loadButton.textContent = record.localOnly && record.pending && !LOCAL_ONLY_MODE ? "上传" : "载入";
-    loadButton.dataset.recordId = record.id;
+    loadButton.dataset.recordId = record.localRef || record.id;
     loadButton.dataset.localRecord = localOnly || record.localOnly ? "1" : "";
     if (record.localOnly && record.pending && !LOCAL_ONLY_MODE) loadButton.dataset.uploadRecord = "1";
     actions.append(deleteButton, loadButton);
@@ -1189,40 +1579,50 @@ function renderArchiveResults(records, localOnly) {
   });
 }
 
-function deleteLocalFlightRecord(id) {
-  const record = localRecordArchive().find((item) => item.id === id);
-  if (!record) {
-    notify("没有找到可删除的本机记录");
-    searchFlightRecords();
-    return;
-  }
+async function deleteLocalFlightRecord(id) {
+  const selected = resolveLocalRecord(id);
+  if (!selected) { notify("记录已更新，请重新打开记录夹后再选择。"); return; }
+  const record = selected.record;
   const title = `${record.meta?.dateUtc || ""} ${record.meta?.flightNo || ""} ${record.meta?.sector || ""}`.trim();
-  const ok = window.confirm(`确认删除这条记录吗？\n${title || "未命名记录"}\n删除后无法从本机记录夹恢复。`);
-  if (!ok) return;
-  writeLocalRecordArchive(localRecordArchive().filter((item) => item.id !== id));
-  writePendingRecordArchive(pendingRecordArchive().filter((item) => item.id !== id));
-  if (recordFlightKey(record) && lastSavedFlightKey === recordFlightKey(record)) lastSavedFlightKey = "";
-  searchFlightRecords();
-  updatePageControls();
-  notify("已删除记录");
+  if (!window.confirm(`确认删除这条记录吗？\n${title || "未命名记录"}\n删除后无法从本机记录夹恢复。`)) return;
+  try {
+    await storage.atomic(() => {
+      const archive = localRecordArchive(), current = resolveLocalRecord(id, archive);
+      if (!current) throw new Error("记录已更新");
+      writeLocalRecordArchive(archive.filter((item, index) => index !== current.index));
+      writePendingRecordArchive(pendingRecordArchive().filter(item => {
+        const sameSource = item.id === record.id || String(record.id || "").startsWith(`${pendingRecordKey(item)}~recovered-`);
+        return !(sameSource && pendingRecordSignature(item) === pendingRecordSignature(record));
+      }));
+    });
+    // Anonymous records share an empty key. Removing a different record must
+    // not invalidate a saved snapshot that still has an archive copy.
+    if (recordFlightKey(record) === lastSavedFlightKey && !localRecordArchive().some(item =>
+      recordFlightKey(item) === lastSavedFlightKey && contentSignature(item.state) === lastSavedContentSignature)) {
+      lastSavedFlightKey = ""; lastSavedContentSignature = null;
+    }
+    await searchFlightRecords(); updatePageControls(); notify("已删除记录");
+  } catch (error) { persistenceFailure(error, "删除"); }
 }
 
 async function loadFlightRecord(id, localOnly) {
-  let record;
-  if (localOnly || LOCAL_ONLY_MODE) {
-    record = localRecordArchive().find((item) => item.id === id);
-  } else {
-    const response = await fetch(`${RECORDS_URL}/${encodeURIComponent(id)}`, { cache: "no-store" });
-    if (!response.ok) throw new Error("load failed");
-    record = await response.json();
-  }
-  if (!record?.state) return;
-  appState = record.state;
-  markCurrentFlightSaved(record.meta);
-  renderState();
-  save();
-  $("#archivePanel").hidden = true;
-  hideQuickPhraseDock();
+  if ($("#handwritingEditor")?.hasAttribute("open")) throw new Error("请先保存并收起手写，再载入记录。");
+  await withEditingBlocked(async () => {
+    let record;
+    if (localOnly || LOCAL_ONLY_MODE) {
+      record = resolveLocalRecord(id)?.record;
+    } else {
+      const response = await fetch(`${RECORDS_URL}/${encodeURIComponent(id)}`, { cache: "no-store" });
+      if (!response.ok) throw new Error("load failed");
+      record = await response.json();
+    }
+    if (!record?.state) return;
+    const prior = captureCurrentState(), next = normalizeStoredState(record.state);
+    next.savedFlightKey = recordFlightKey(record);
+    await storage.atomic(() => { preserveUnarchivedDraft(prior); writeProtectedData(STORAGE_KEY, JSON.stringify(next)); });
+    appState = next; loadedLocalRecordSignature = JSON.stringify(record); lastSavedFlightKey = recordFlightKey(record); lastSavedContentSignature = contentSignature(record.state); renderState();
+    $("#archivePanel").hidden = true; hideQuickPhraseDock();
+  });
 }
 
 function openArchivePanel() {
@@ -1234,7 +1634,7 @@ function openArchivePanel() {
 }
 
 function restore() {
-  const raw = localStorage.getItem(STORAGE_KEY);
+  const raw = storage.getItem(STORAGE_KEY);
   if (!raw) {
     appState.common.dateUtc = todayUtc();
     renderState();
@@ -1243,29 +1643,11 @@ function restore() {
 
   try {
     const data = JSON.parse(raw);
-    if (Array.isArray(data.pages)) {
-      appState = {
-        common: data.common || {},
-        pages: data.pages.length ? data.pages : [{}],
-        currentPage: Math.min(data.currentPage || 0, Math.max((data.pages.length || 1) - 1, 0)),
-      };
-    } else {
-      const fields = data.fields || {};
-      appState = {
-        common: Object.fromEntries(COMMON_IDS.map((id) => [id, fields[id] || ""])),
-        pages: [
-          Object.fromEntries(
-            storableFields()
-              .filter((el) => !el.id || !COMMON_IDS.includes(el.id))
-              .map((el) => [el.id || pathFor(el), fields[el.id || pathFor(el)] || ""])
-          ),
-        ],
-        currentPage: 0,
-      };
-    }
+    appState = normalizeStoredState(data);
     if (!appState.common.dateUtc) appState.common.dateUtc = todayUtc();
     renderState();
   } catch {
+    protectExistingData();
     appState = { common: { dateUtc: todayUtc() }, pages: [{}], currentPage: 0 };
     renderState();
   }
@@ -1278,7 +1660,8 @@ function renderState() {
     input.value = completeVhfInput(input.value);
     $(".vhf-display", input.closest(".vhf-field")).value = formatVhf(input.value);
   });
-  updateCaptainFn();
+  handwriting?.render();
+  if (!$("#captainFn").value) updateCaptainFn();
   recalculate();
   $$(".check-card").forEach(updateCheckTime);
   updatePageControls();
@@ -1286,42 +1669,45 @@ function renderState() {
 
 function updatePageControls() {
   $("#pageIndicator").value = `第 ${appState.currentPage + 1} 页 / 共 ${appState.pages.length} 页`;
-  $("#prevPage").disabled = appState.currentPage === 0;
+  $("#prevPage").disabled = Boolean(editingBlocks || appState.currentPage === 0);
+  $("#nextPage").disabled = Boolean(editingBlocks);
+  $("#saveRecord").disabled = Boolean(explicitSaveBusy || editingBlocks);
   $("#clearAll").disabled = !canClearCurrentFlight();
 }
 
 function goToPage(index) {
-  save();
-  appState.currentPage = index;
-  renderState();
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+  syncStateFromDom();
+  appState.currentPage = Math.max(0, Math.min(index, appState.pages.length - 1));
+  renderState(); save();
 }
 
 function nextPage() {
-  save();
+  syncStateFromDom();
   if (appState.currentPage === appState.pages.length - 1) appState.pages.push({});
   appState.currentPage += 1;
-  renderState();
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+  renderState(); save();
 }
 
-function resetCurrentFlight() {
-  lastSavedFlightKey = "";
-  appState = { common: {}, pages: [{}], currentPage: 0 };
-  renderState();
-  save();
+async function resetCurrentFlight() {
+  if ($("#handwritingEditor")?.hasAttribute("open")) throw new Error("请先保存并收起手写，再清除当前记录。");
+  const next = { common: { dateUtc: todayUtc() }, pages: [{}], currentPage: 0 };
+  await withEditingBlocked(async () => {
+    await storage.atomic(() => { writeProtectedData(STORAGE_KEY, JSON.stringify(next)); });
+    lastSavedFlightKey = ""; lastSavedContentSignature = null; loadedLocalRecordSignature = null; appState = next; renderState();
+  });
 }
 
-function clearAllFields() {
+async function clearAllFields() {
   if (!canClearCurrentFlight()) return;
-  const ok = window.confirm("确认清除当前界面全部填写内容吗？已保存的历史记录不会删除。");
-  if (!ok) return;
-  resetCurrentFlight();
+  if (!window.confirm("确认清除当前界面全部填写内容吗？已保存的历史记录不会删除。")) return;
+  try { await resetCurrentFlight(); } catch (error) { persistenceFailure(error, "清除"); }
 }
 
 function bindEvents() {
   let lastSingleTouchAt = 0;
   let lastPhraseTouchAt = 0;
+  let phraseTouch = null;
+  let dockTouch = null;
 
   $("#themeToggle").addEventListener("click", () => {
     applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
@@ -1334,6 +1720,7 @@ function bindEvents() {
   $("#nextPage").addEventListener("click", nextPage);
 
   $("#saveRecord").addEventListener("click", saveFlightRecord);
+  $("#retryStorage").addEventListener("click", saveFlightRecord);
   $("#clearAll").addEventListener("click", clearAllFields);
   $("#openArchive").addEventListener("click", openArchivePanel);
   $("#closeArchive").addEventListener("click", () => {
@@ -1342,6 +1729,10 @@ function bindEvents() {
   $("#searchArchive").addEventListener("click", searchFlightRecords);
   $("#exportLocalRecords").addEventListener("click", exportLocalRecords);
   $("#importLocalRecords").addEventListener("change", (event) => importLocalRecords(event.target.files?.[0]));
+  $("#importNativeBackup").addEventListener("click", importNativeBackup);
+  const nativeBackup = Boolean(window.Capacitor?.isNativePlatform?.());
+  $("#importNativeBackup").hidden = !nativeBackup;
+  $("#importWebBackup").hidden = nativeBackup;
   $("#archiveFlightNo").addEventListener("input", (event) => {
     event.target.value = event.target.value.replace(/\D/g, "").slice(0, 4);
   });
@@ -1365,8 +1756,60 @@ function bindEvents() {
   });
 
   quickPhraseDock().addEventListener("pointerdown", (event) => {
-    if (event.target.closest(".phrase-button")) event.preventDefault();
+    // Padding and gaps belong to the toolbar too; never let them take focus.
+    event.preventDefault();
+    const button = event.target.closest(".phrase-button");
+    if (!button) return;
+    if (event.pointerType === "touch") {
+      phraseTouch = event.isPrimary
+        ? { button, note: activeCommNote, pointerId: event.pointerId, x: event.clientX, y: event.clientY }
+        : null;
+    }
   });
+
+  quickPhraseDock().addEventListener("touchstart", (event) => {
+    // WebKit can dismiss the keyboard on a gap tap despite pointerdown being
+    // cancelled. Cancel the native touch default before it can blur the note.
+    event.preventDefault();
+    const touch = event.touches.length === 1 ? event.touches[0] : null;
+    dockTouch = touch
+      ? { id: touch.identifier, x: touch.clientX, y: touch.clientY, scrollLeft: quickPhraseDock().scrollLeft }
+      : null;
+    const button = event.target.closest(".phrase-button");
+    phraseTouch = touch && button
+      ? { ...phraseTouch, button, note: activeCommNote, x: touch.clientX, y: touch.clientY }
+      : null;
+  }, { passive: false });
+
+  quickPhraseDock().addEventListener("touchmove", (event) => {
+    event.preventDefault();
+    const touch = [...event.touches].find((item) => item.identifier === dockTouch?.id);
+    if (!touch || !dockTouch || event.touches.length !== 1) {
+      phraseTouch = null;
+      return;
+    }
+    const dx = touch.clientX - dockTouch.x;
+    const dy = touch.clientY - dockTouch.y;
+    if (Math.hypot(dx, dy) > 10) phraseTouch = null;
+    // Cancelling touchstart also cancels native panning. Preserve horizontal
+    // access to the remaining shortcuts without moving focus or inserting text.
+    if (Math.abs(dx) > Math.abs(dy)) quickPhraseDock().scrollLeft = dockTouch.scrollLeft - dx;
+  }, { passive: false });
+
+  quickPhraseDock().addEventListener("touchend", (event) => {
+    event.preventDefault();
+    dockTouch = null;
+  }, { passive: false });
+  quickPhraseDock().addEventListener("touchcancel", () => {
+    dockTouch = null;
+    phraseTouch = null;
+  });
+
+  document.addEventListener("pointermove", (event) => {
+    if (!phraseTouch || phraseTouch.pointerId !== event.pointerId) return;
+    if (Math.hypot(event.clientX - phraseTouch.x, event.clientY - phraseTouch.y) > 10) phraseTouch = null;
+  });
+  document.addEventListener("pointercancel", () => { phraseTouch = null; });
 
   window.visualViewport?.addEventListener("resize", scheduleQuickPhraseDockSync);
   window.visualViewport?.addEventListener("scroll", scheduleQuickPhraseDockSync);
@@ -1394,7 +1837,10 @@ function bindEvents() {
       event.preventDefault();
       event.stopImmediatePropagation();
       lastPhraseTouchAt = Date.now();
-      activatePhraseButton(button);
+      const touch = phraseTouch;
+      phraseTouch = null;
+      if (event.changedTouches.length !== 1 || event.touches.length || touch?.button !== button) return;
+      activatePhraseButton(button, touch.note);
     },
     { passive: false }
   );
@@ -1492,7 +1938,7 @@ function bindEvents() {
 
   document.addEventListener("focusout", (event) => {
     if (!event.target.matches("#captainFn")) return;
-    persistCustomLicense($("#captain").value, event.target.value);
+    try { persistCustomLicense($("#captain").value, event.target.value); } catch (error) { storage.report(error); }
     save();
   });
 
@@ -1513,9 +1959,7 @@ function bindEvents() {
     }
 
     if (event.target.matches("[data-record-id]")) {
-      loadFlightRecord(event.target.dataset.recordId, event.target.dataset.localRecord === "1").catch(() => {
-        notify("载入失败");
-      });
+      loadFlightRecord(event.target.dataset.recordId, event.target.dataset.localRecord === "1").catch(error => persistenceFailure(error, "载入"));
       return;
     }
 
@@ -1541,27 +1985,61 @@ function bindEvents() {
   window.setInterval(retryPendingSync, 30000);
 }
 
+function configureOfflineShell() {
+  // Native bundles serve their own offline resources. HTTP local-only mode is
+  // still a browser app and needs its own worker after a fresh offline launch.
+  if (!["http:", "https:"].includes(window.location.protocol) || window.Capacitor?.isNativePlatform?.()) return;
+  if (!("serviceWorker" in navigator) || typeof navigator.serviceWorker?.register !== "function") return;
+  // Registration defaults to this script's directory. Never unregister workers
+  // belonging to another application sharing the same browser origin.
+  try { return navigator.serviceWorker.register("sw.js").catch(() => {}); }
+  catch { /* Optional shell caching cannot invalidate an opened local store. */ }
+}
+
 async function boot() {
+  const controls = $$("main input, main textarea, main button").filter(el => !el.disabled);
+  controls.forEach(el => { el.disabled = true; });
+  const validate = values => {
+    const decode = key => values[key] == null ? null : JSON.parse(values[key]);
+    const draft = decode(STORAGE_KEY); if (draft !== null) normalizeStoredState(draft);
+    for (const key of [RECORD_ARCHIVE_KEY, PENDING_RECORD_ARCHIVE_KEY]) {
+      const records = decode(key);
+      if (records !== null && (!Array.isArray(records) || !records.every(r => plainObject(r) && plainObject(r.meta) && plainObject(r.state)))) throw new Error("原记录格式暂不支持");
+      if (records) records.forEach(record => normalizeStoredState(record.state));
+    }
+    const licenses = decode(CUSTOM_LICENSE_KEY); if (licenses !== null && !plainObject(licenses)) throw new Error("原档案格式暂不支持");
+    const checkpoint = decode(UPGRADE_BACKUP_KEY);
+    if (checkpoint !== null && (!plainObject(checkpoint) || checkpoint.version !== 1 || !plainObject(checkpoint.storage) || !PRESERVED_KEYS.every(key => Object.prototype.hasOwnProperty.call(checkpoint.storage,key) && (checkpoint.storage[key] === null || typeof checkpoint.storage[key] === "string")))) throw new Error("升级恢复副本格式暂不支持");
+  };
+  storage = await createFlightStorage({ keys: [...PRESERVED_KEYS, UPGRADE_BACKUP_KEY], validate, onStatus: showStorageState });
+  window.flightStorage = storage;
+  if (storage.startupError) protectExistingData(true);
+  controls.forEach(el => { el.disabled = false; });
+  customLicenseArchive = loadCustomLicenseArchive();
+  try { ensureUpgradeBackup(); } catch { /* Existing keys remain untouched and writes are blocked. */ }
   scheduleAppViewportHeightUpdate();
-  applyTheme(localStorage.getItem(THEME_KEY) || "light");
+  applyTheme(storage.getItem(THEME_KEY) || "light");
   createRows();
   createQuickPhraseDock();
+  handwriting = createFlightHandwriting({ getState: () => appState, persist: save, hidePhrases: hideQuickPhraseDock, stampRow });
   await loadRemoteLicenseArchive();
   clearPendingStateForLocalMode();
   restore();
+  const currentSignature = contentSignature(appState);
+  const matching = localRecordArchive().filter(record => recordFlightKey(record) === currentFlightKey() && contentSignature(record.state) === currentSignature);
+  // Duplicate exact snapshots still protect clearing. Only a unique match
+  // below identifies a record that may be replaced on the next save.
+  const saved = matching[0] || localRecordArchive().find(record => !isRecoveredRecord(record) && recordFlightKey(record) === currentFlightKey());
+  if (matching.length === 1) loadedLocalRecordSignature = JSON.stringify(matching[0]);
+  if (saved) { lastSavedFlightKey = recordFlightKey(saved); lastSavedContentSignature = contentSignature(saved.state); }
   bindEvents();
+  document.documentElement.dataset.storageReady = "true";
+  storage.flush().catch(error => storage.report(error));
+  updatePageControls();
+  if (dataProtectionMessage) notify(dataProtectionMessage);
   retryPendingSync();
 
-  if ("serviceWorker" in navigator) {
-    if (LOCAL_ONLY_MODE) {
-      navigator.serviceWorker
-        .getRegistrations?.()
-        .then((registrations) => registrations.forEach((registration) => registration.unregister()))
-        .catch(() => {});
-    } else {
-      navigator.serviceWorker.register("sw.js").catch(() => {});
-    }
-  }
+  configureOfflineShell();
 }
 
-boot();
+boot().catch(error => { if (storage) storage.report(error); const label = document.querySelector("#storageStatusText"); if (label) label.textContent = "本机记录未能打开，请保留原数据并联系支持。"; });
