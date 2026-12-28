@@ -752,7 +752,23 @@ output {
   background: transparent;
   resize: none;
 }
-.handwriting-cell [hidden] { display: none !important; }
+.handwriting-cell [hidden],
+.handwriting-vhf-cell [hidden],
+.handwriting-dialog [hidden] { display: none !important; }
+.handwriting-vhf-cell {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+.handwriting-vhf-preview {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  display: block;
+  width: calc(100% - 8px);
+  height: calc(100% - 8px);
+  pointer-events: none;
+}
 body.handwriting-open { overflow: hidden; }
 .handwriting-dialog {
   width: min(940px, calc(100vw - 28px));
@@ -765,6 +781,9 @@ body.handwriting-open { overflow: hidden; }
   color: var(--ink);
   box-shadow: var(--shadow);
   overscroll-behavior: contain;
+}
+.handwriting-dialog.handwriting-dual {
+  width: min(1120px, calc(100vw - 28px));
 }
 .handwriting-dialog::backdrop { background: rgba(20, 30, 32, .45); }
 .handwriting-overlay {
@@ -796,11 +815,38 @@ body.handwriting-open { overflow: hidden; }
 }
 .handwriting-tools { justify-content: space-between; margin-bottom: 12px; }
 .handwriting-tools button { min-height: 42px; }
-#handwritingCanvas {
+.handwriting-clear-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.handwriting-workspace {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 12px;
+}
+.handwriting-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.handwriting-pane-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  margin: 0 0 6px;
+  line-height: 1.2;
+}
+.handwriting-stage {
+  position: relative;
+  min-width: 0;
+}
+#handwritingCanvas,
+#handwritingVhfCanvas {
   display: block;
   width: 100%;
   height: auto;
-  aspect-ratio: 10 / 3;
   border: 0;
   outline: 1px solid var(--grid-line);
   margin-inline: auto;
@@ -813,12 +859,47 @@ body.handwriting-open { overflow: hidden; }
   -webkit-user-select: none;
   cursor: crosshair;
 }
+#handwritingCanvas { aspect-ratio: 10 / 3; }
+.handwriting-locked {
+  width: 100%;
+  height: 100%;
+  padding: 8px 6px;
+  border: 1px dashed var(--grid-line);
+  border-radius: 6px;
+  background: var(--field-muted);
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  text-align: center;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.handwriting-locked-value {
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.handwriting-locked-hint {
+  font-size: 11px;
+  line-height: 1.25;
+}
 #handwritingStatus { color: var(--danger); font-size: 14px; margin: 12px 0 0; }
 #handwritingStatus:empty { display: none; }
 @media (max-height: 500px) {
   .handwriting-dialog { width: min(940px, calc((var(--app-height, 100vh) - 170px) * 10 / 3)); padding: 10px; }
+  .handwriting-dialog.handwriting-dual { width: min(1120px, calc(100vw - 28px)); }
   .handwriting-header { margin-bottom: 8px; }
   .handwriting-tools { margin-bottom: 8px; }
+  .handwriting-pane-label { margin-bottom: 4px; }
 }
 
 /* Persistence feedback stays visible without changing the flight sheet. */

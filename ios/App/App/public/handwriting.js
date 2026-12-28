@@ -2,12 +2,24 @@
 window.createFlightHandwriting = function ({ getState, persist, hidePhrases, stampRow }) {
   const dialog = document.querySelector("#handwritingEditor");
   const canvas = document.querySelector("#handwritingCanvas");
+  const vhfCanvas = document.querySelector("#handwritingVhfCanvas");
+  const vhfPane = document.querySelector("#handwritingVhfPane");
+  const vhfStage = document.querySelector("#handwritingVhfStage");
+  const vhfLocked = document.querySelector("#handwritingVhfLocked");
+  const vhfLockedValue = document.querySelector("#handwritingVhfLockedValue");
+  const vhfLockedHint = document.querySelector("#handwritingVhfLockedHint");
+  const noteLabel = document.querySelector("#handwritingNoteLabel");
+  const noteStage = document.querySelector("#handwritingNoteStage");
+  const workspace = dialog.querySelector(".handwriting-workspace");
   const undo = document.querySelector("#undoHandwriting");
   const clear = document.querySelector("#clearHandwriting");
+  const clearVhf = document.querySelector("#clearVhfHandwriting");
   const status = document.querySelector("#handwritingStatus");
   const entries = [];
   const WIDTH = 1200, HEIGHT = 360;
-  let active = null, activeSize = null, drawing = null, undoStack = [], frame = 0;
+  const VHF_FALLBACK = [260, 160];
+  let active = null, activeSize = null, activeVhf = null, activeVhfSize = null;
+  let drawing = null, undoStack = [], frame = 0;
   const inkButtons = new Map();
   let buttonTap = null, lastButtonGesture = null;
   const nativeModal = typeof dialog.showModal === "function" && typeof dialog.close === "function";
@@ -93,7 +105,10 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
       Boolean(cell(entry) && !valid(cell(entry)));
   }
   function strokes(entry) { return valid(cell(entry)) ? cell(entry).strokes : []; }
-  function storedSize(entry) { return cell(entry)?.canvasSize || [WIDTH, HEIGHT]; }
+  function storedSize(entry) { return cell(entry)?.canvasSize || (entry.isVhf ? VHF_FALLBACK : [WIDTH, HEIGHT]); }
+  function isVhfLocked(entry) {
+    return Boolean(entry && (entry.input.value.length > 0 || blocked(entry)));
+  }
   function previewRect(entry) {
     // Empty previews are hidden, but remain absolutely positioned when shown.
     const hidden = entry.preview.hidden;
@@ -106,6 +121,14 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
     const rect = previewRect(entry);
     const padding = Math.min(2, rect.width / 4, rect.height / 4);
     const width = rect.width - padding * 2, height = rect.height - padding * 2;
+    if (entry.isVhf) {
+      if (width <= 0 || height <= 0) return VHF_FALLBACK.slice();
+      // Match the paired note cell's vertical logical scale so both canvases
+      // draw with identical stroke weight and point sampling density.
+      const noteSize = entry.note ? newSize(entry.note) : [WIDTH, HEIGHT];
+      const logicalHeight = noteSize[1];
+      return [Math.max(1, Math.min(24000, logicalHeight * width / height)), logicalHeight];
+    }
     return width > 0 && height > 0 ? [WIDTH, Math.max(1, Math.min(24000, WIDTH * height / width))] : [WIDTH, HEIGHT];
   }
   function snapshot(entry) {
@@ -113,8 +136,8 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
     return value ? { ...value, strokes: strokes(entry).slice(),
       ...(value.canvasSize ? { canvasSize: value.canvasSize.slice() } : {}) } : null;
   }
-  function remember() {
-    undoStack.push(snapshot(active));
+  function remember(entry) {
+    undoStack.push({ entry, value: snapshot(entry) });
     if (undoStack.length > 50) undoStack.shift();
   }
   function drawInk(ctx, ink, size) {
@@ -131,25 +154,72 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
       }
     }
   }
-  function paint(target, ink) {
-    const rect = target.getBoundingClientRect(), ratio = Math.min(window.devicePixelRatio || 1, 3);
+  function paint(target, ink, size) {
+    const rect = target.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const ratio = Math.min(window.devicePixelRatio || 1, 3);
     target.width = Math.max(1, Math.round(rect.width * ratio));
     target.height = Math.max(1, Math.round(rect.height * ratio));
     const ctx = target.getContext("2d");
-    ctx.setTransform(target.width / activeSize[0], 0, 0, target.height / activeSize[1], 0, 0);
-    drawInk(ctx, ink, activeSize);
+    ctx.setTransform(target.width / size[0], 0, 0, target.height / size[1], 0, 0);
+    drawInk(ctx, ink, size);
+  }
+  function syncVhfPane() {
+    const dual = Boolean(activeVhf);
+    vhfPane.hidden = !dual;
+    clearVhf.hidden = !dual;
+    noteLabel.hidden = !dual;
+    clear.textContent = dual ? "清空记录" : "清空笔迹";
+    if (!dual) return;
+    const locked = isVhfLocked(activeVhf);
+    vhfCanvas.hidden = locked;
+    vhfLocked.hidden = !locked;
+    if (locked) {
+      if (blocked(activeVhf)) {
+        vhfLockedValue.textContent = "格式暂不支持";
+        vhfLockedHint.textContent = "原数据已保留";
+      } else {
+        vhfLockedValue.textContent = activeVhf.input.value;
+        vhfLockedHint.textContent = "已有文字，清空后可手写";
+      }
+    }
   }
   function layoutEditor() {
     if (!active || !editorIsOpen()) return;
     const style = getComputedStyle(dialog);
     const vertical = element => {
+      if (!element || element.hidden) return 0;
       const rect = element.getBoundingClientRect(), css = getComputedStyle(element);
       return rect.height ? rect.height + parseFloat(css.marginTop) + parseFloat(css.marginBottom) : 0;
     };
     const width = dialog.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
     const availableHeight = Math.max(32, (window.visualViewport?.height || innerHeight) - 32 -
       parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) -
-      vertical(dialog.querySelector(".handwriting-header")) - vertical(dialog.querySelector(".handwriting-tools")) - vertical(status));
+      vertical(dialog.querySelector(".handwriting-header")) - vertical(dialog.querySelector(".handwriting-tools")) -
+      vertical(noteLabel) - vertical(status));
+    if (activeVhf) {
+      const gap = parseFloat(getComputedStyle(workspace).columnGap || getComputedStyle(workspace).gap) || 12;
+      const vhfAspect = activeVhfSize[0] / activeVhfSize[1];
+      const noteAspect = activeSize[0] / activeSize[1];
+      const displayHeight = Math.max(24, Math.min(availableHeight, (width - gap) / (vhfAspect + noteAspect)));
+      const vhfWidth = displayHeight * vhfAspect;
+      const noteWidth = displayHeight * noteAspect;
+      vhfStage.style.width = `${vhfWidth}px`;
+      vhfStage.style.height = `${displayHeight}px`;
+      vhfCanvas.style.width = `${vhfWidth}px`;
+      vhfCanvas.style.height = `${displayHeight}px`;
+      vhfCanvas.style.aspectRatio = `${activeVhfSize[0]} / ${activeVhfSize[1]}`;
+      noteStage.style.width = `${noteWidth}px`;
+      noteStage.style.height = `${displayHeight}px`;
+      canvas.style.width = `${noteWidth}px`;
+      canvas.style.height = `${displayHeight}px`;
+      canvas.style.aspectRatio = `${activeSize[0]} / ${activeSize[1]}`;
+      return;
+    }
+    vhfStage.style.width = "";
+    vhfStage.style.height = "";
+    noteStage.style.width = "";
+    noteStage.style.height = "";
     const aspect = activeSize[0] / activeSize[1];
     const displayWidth = Math.min(width, availableHeight * aspect);
     canvas.style.width = `${displayWidth}px`;
@@ -184,10 +254,12 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
     entry.input.hidden = hasInk;
     entry.preview.hidden = !hasInk;
     entry.wrap.classList.toggle("has-handwriting", hasInk);
-    entry.button.disabled = entry.input.value.length > 0 || unsupported;
-    entry.button.title = unsupported ? "笔迹格式暂不支持，原数据已保留" :
-      entry.input.value.length ? "已有文字，清空后可手写" : `${entry.name} · 展开手写`;
-    entry.button.setAttribute("aria-label", entry.button.title);
+    if (entry.button) {
+      entry.button.disabled = entry.input.value.length > 0 || unsupported;
+      entry.button.title = unsupported ? "笔迹格式暂不支持，原数据已保留" :
+        entry.input.value.length ? "已有文字，清空后可手写" : `${entry.name} · 展开手写`;
+      entry.button.setAttribute("aria-label", entry.button.title);
+    }
     entry.preview.setAttribute("aria-label", `${entry.name}的笔迹`);
     if (hasInk) paintPreview(entry, ink);
   }
@@ -224,26 +296,34 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
   }
   function repaint() {
     if (!active) return;
-    paint(canvas, strokes(active));
+    syncVhfPane();
+    paint(canvas, strokes(active), activeSize);
+    if (activeVhf && !isVhfLocked(activeVhf)) paint(vhfCanvas, strokes(activeVhf), activeVhfSize);
     undo.disabled = !undoStack.length;
     clear.disabled = !strokes(active).length;
+    clearVhf.disabled = !activeVhf || isVhfLocked(activeVhf) || !strokes(activeVhf).length;
   }
   function requestPaint() {
     if (!frame) frame = requestAnimationFrame(() => { frame = 0; repaint(); });
   }
   function finish() {
     if (!drawing) return;
-    const id = drawing.id;
+    const { id, canvas: targetCanvas } = drawing;
     drawing = null;
-    if (canvas.hasPointerCapture?.(id)) canvas.releasePointerCapture(id);
+    if (targetCanvas.hasPointerCapture?.(id)) targetCanvas.releasePointerCapture(id);
     saveInk(); repaint();
   }
   function open(entry) {
     if (editorIsOpen() || entry.input.value.length || blocked(entry)) return;
     hidePhrases(); document.activeElement?.blur();
-    active = entry; activeSize = strokes(entry).length ? storedSize(entry).slice() : newSize(entry);
+    active = entry;
+    activeVhf = entry.vhf || null;
+    activeSize = strokes(entry).length ? storedSize(entry).slice() : newSize(entry);
+    activeVhfSize = activeVhf ? (strokes(activeVhf).length ? storedSize(activeVhf).slice() : newSize(activeVhf)) : null;
     undoStack = []; status.textContent = "";
     document.querySelector("#handwritingTitle").textContent = entry.name;
+    dialog.classList.toggle("handwriting-dual", Boolean(activeVhf));
+    syncVhfPane();
     document.body.classList.add("handwriting-open");
     showEditor(); layoutEditor(); repaint();
   }
@@ -260,18 +340,46 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
     preview.width = WIDTH; preview.height = HEIGHT; preview.className = "handwriting-preview"; preview.hidden = true;
     const button = document.createElement("button");
     button.type = "button"; button.className = "handwriting-entry"; button.textContent = "↗"; button.dataset.inkKey = key;
-    const entry = { input, key, name, wrap, preview, button };
+    const entry = { input, key, name, wrap, preview, button, isVhf: false };
     wrap.append(preview, button); entries.push(entry);
     inkButtons.set(button, () => open(entry));
     input.addEventListener("input", () => renderEntry(entry));
     input.addEventListener("beforeinput", event => { if (strokes(entry).length || blocked(entry)) event.preventDefault(); });
+    return entry;
+  }
+  function addVhf(input, key, name, wrap) {
+    wrap.classList.add("handwriting-vhf-cell");
+    if (!input.hasAttribute("aria-label")) input.setAttribute("aria-label", name);
+    const preview = document.createElement("canvas");
+    preview.setAttribute("role", "img");
+    preview.width = VHF_FALLBACK[0]; preview.height = VHF_FALLBACK[1];
+    preview.className = "handwriting-vhf-preview";
+    preview.dataset.vhfInkKey = key;
+    preview.hidden = true;
+    const entry = { input, key, name, wrap, preview, button: null, isVhf: true };
+    wrap.append(preview); entries.push(entry);
+    wrap.addEventListener("pointerdown", event => {
+      if (strokes(entry).length || blocked(entry)) event.preventDefault();
+    });
+    wrap.addEventListener("click", event => {
+      if (strokes(entry).length || blocked(entry)) event.preventDefault();
+    });
+    input.addEventListener("focus", () => {
+      if (strokes(entry).length || blocked(entry)) input.blur();
+    });
+    input.addEventListener("input", () => renderEntry(entry));
+    input.addEventListener("beforeinput", event => { if (strokes(entry).length || blocked(entry)) event.preventDefault(); });
+    return entry;
   }
   document.querySelectorAll(".comm-row").forEach(row => {
     const i = Number(row.dataset.index);
-    add(row.querySelector(".comm-note"), `comm-note-${i}`, `第 ${i + 1} 行 / 联络记录`, row.querySelector(".comm-record"));
+    const vhfEntry = addVhf(row.querySelector(".vhf-rest"), `vhf-rest-${i}`, `第 ${i + 1} 行 / 联络对象`, row.querySelector(".vhf-field"));
+    const noteEntry = add(row.querySelector(".comm-note"), `comm-note-${i}`, `第 ${i + 1} 行 / 联络记录`, row.querySelector(".comm-record"));
+    noteEntry.vhf = vhfEntry;
+    vhfEntry.note = noteEntry;
   });
-  add(document.querySelector("#todo"), "todo", "备注");
-  entries[entries.length - 1].wrap.classList.add("handwriting-notes");
+  const todoEntry = add(document.querySelector("#todo"), "todo", "备注");
+  todoEntry.wrap.classList.add("handwriting-notes");
   // Watch the cell, not its canvas: bitmap resizing must not change the layout.
   let previewFrame = 0;
   const previewObserver = new ResizeObserver(() => {
@@ -334,6 +442,13 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
     const tap = buttonTap; buttonTap = null;
     lastButtonGesture = { ...tap, at: performance.now() };
   }, true);
+  document.addEventListener("touchend", event => {
+    const touch = event.changedTouches?.[0];
+    if (!touch) return;
+    const recent = lastButtonGesture && performance.now() - lastButtonGesture.at < 100 &&
+      Math.hypot(touch.clientX - lastButtonGesture.x, touch.clientY - lastButtonGesture.y) < 24;
+    if (buttonTap || recent) event.preventDefault();
+  }, { capture: true, passive: false });
   document.addEventListener("click", event => {
     const last = lastButtonGesture;
     const pointerClick = event.detail !== 0 || Boolean(event.pointerType);
@@ -350,76 +465,97 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
     return [Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)),
       Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height))];
   }
-  canvas.addEventListener("pointerdown", event => {
-    event.preventDefault();
-    if (!active || drawing || event.button !== 0 || !event.isPrimary) return;
-    const bounds = canvas.getBoundingClientRect();
-    // WKWebView may deliver a captured pointer to the canvas after modal layout
-    // changes, even when the contact is over a toolbar button. Never turn that
-    // contact into a clamped edge dot (which would consume the next Undo).
-    if (event.clientX < bounds.left || event.clientX > bounds.right ||
-        event.clientY < bounds.top || event.clientY > bounds.bottom) return;
-    if (strokes(active).length >= 512) { status.textContent = "本格笔划较多，请撤销或清理后继续。"; return; }
-    const target = page(true);
-    if (!target) return;
-    const ink = strokes(active);
-    remember();
-    const stroke = [point(event, bounds)];
-    target[active.key] = { ...cell(active), strokes: [...ink, stroke],
-      ...(!ink.length ? { canvasSize: activeSize.slice() } : {}) };
-    drawing = { id: event.pointerId, bounds, stroke };
-    canvas.setPointerCapture(event.pointerId);
-    if (active.input.matches(".comm-note")) stampRow(active.input);
-    repaint();
-  });
-  canvas.addEventListener("pointermove", event => {
-    if (!drawing || drawing.id !== event.pointerId) return;
-    event.preventDefault();
-    const events = event.getCoalescedEvents?.();
-    for (const sample of events?.length ? events : [event]) {
-      const p = point(sample, drawing.bounds), last = drawing.stroke[drawing.stroke.length - 1];
-      if (Math.hypot((p[0] - last[0]) * activeSize[0], (p[1] - last[1]) * activeSize[1]) > 0.6) drawing.stroke.push(p);
-      if (drawing.stroke.length >= 8192) { finish(); break; }
+  function bindCanvas(targetCanvas, getEntry, getSize, getLocked) {
+    targetCanvas.addEventListener("pointerdown", event => {
+      event.preventDefault();
+      const entry = getEntry(), size = getSize();
+      if (!entry || drawing || getLocked() || event.button !== 0 || !event.isPrimary) return;
+      const bounds = targetCanvas.getBoundingClientRect();
+      // WKWebView may deliver a captured pointer to the canvas after modal layout
+      // changes, even when the contact is over a toolbar button. Never turn that
+      // contact into a clamped edge dot (which would consume the next Undo).
+      if (event.clientX < bounds.left || event.clientX > bounds.right ||
+          event.clientY < bounds.top || event.clientY > bounds.bottom) return;
+      if (strokes(entry).length >= 512) { status.textContent = "本格笔划较多，请撤销或清理后继续。"; return; }
+      const target = page(true);
+      if (!target) return;
+      const ink = strokes(entry);
+      remember(entry);
+      const stroke = [point(event, bounds)];
+      target[entry.key] = { ...cell(entry), strokes: [...ink, stroke],
+        ...(!ink.length ? { canvasSize: size.slice() } : {}) };
+      drawing = { id: event.pointerId, bounds, stroke, canvas: targetCanvas, entry, size };
+      targetCanvas.setPointerCapture(event.pointerId);
+      if (entry.input.matches(".comm-note")) stampRow(entry.input);
+      repaint();
+    });
+    targetCanvas.addEventListener("pointermove", event => {
+      if (!drawing || drawing.canvas !== targetCanvas || drawing.id !== event.pointerId) return;
+      event.preventDefault();
+      const events = event.getCoalescedEvents?.();
+      for (const sample of events?.length ? events : [event]) {
+        const p = point(sample, drawing.bounds), last = drawing.stroke[drawing.stroke.length - 1];
+        if (Math.hypot((p[0] - last[0]) * drawing.size[0], (p[1] - last[1]) * drawing.size[1]) > 0.6) drawing.stroke.push(p);
+        if (drawing.stroke.length >= 8192) { finish(); break; }
+      }
+      requestPaint();
+    });
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      targetCanvas.addEventListener(type, event => {
+        if (drawing?.canvas === targetCanvas && drawing.id === event.pointerId) finish();
+      });
     }
-    requestPaint();
-  });
-  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
-    canvas.addEventListener(type, event => { if (drawing?.id === event.pointerId) finish(); });
   }
+  bindCanvas(canvas, () => active, () => activeSize, () => false);
+  bindCanvas(vhfCanvas, () => activeVhf, () => activeVhfSize, () => isVhfLocked(activeVhf));
+
   // The top-layer modal makes the underlying app inert. Backdrop taps never close it.
   dialog.addEventListener("cancel", event => event.preventDefault());
   dialog.addEventListener("touchmove", event => {
-    if (event.target === canvas) event.preventDefault();
+    if (event.target === canvas || event.target === vhfCanvas) event.preventDefault();
   }, { passive: false });
   inkButtons.set(undo, () => {
     finish();
     if (!undoStack.length) return;
-    const value = undoStack.pop();
-    if (value) page(true)[active.key] = value; else delete page(true)[active.key];
-    activeSize = strokes(active).length ? storedSize(active).slice() : newSize(active);
+    const { entry, value } = undoStack.pop();
+    if (value) page(true)[entry.key] = value; else delete page(true)[entry.key];
+    if (entry === active) activeSize = strokes(active).length ? storedSize(active).slice() : newSize(active);
+    if (entry === activeVhf) activeVhfSize = strokes(activeVhf).length ? storedSize(activeVhf).slice() : newSize(activeVhf);
     saveInk(); layoutEditor(); repaint();
   });
   inkButtons.set(clear, () => {
     finish();
     if (!strokes(active).length) return;
-    remember();
+    remember(active);
     page(true)[active.key] = { ...cell(active), strokes: [] };
     activeSize = newSize(active);
+    saveInk(); layoutEditor(); repaint();
+  });
+  inkButtons.set(clearVhf, () => {
+    finish();
+    if (!activeVhf || isVhfLocked(activeVhf) || !strokes(activeVhf).length) return;
+    remember(activeVhf);
+    page(true)[activeVhf.key] = { ...cell(activeVhf), strokes: [] };
+    activeVhfSize = newSize(activeVhf);
     saveInk(); layoutEditor(); repaint();
   });
   inkButtons.set(document.querySelector("#collapseHandwriting"), () => {
     finish();
     if (!saveInk()) return;
     const button = active.button;
-    closeEditor(); active = null; activeSize = null; undoStack = [];
+    closeEditor(); active = null; activeSize = null; activeVhf = null; activeVhfSize = null; undoStack = [];
+    dialog.classList.remove("handwriting-dual");
     document.body.classList.remove("handwriting-open"); render();
     button.focus({ preventScroll: true });
   });
-  new ResizeObserver(() => { if (editorIsOpen()) repaint(); }).observe(canvas);
+  const canvasObserver = new ResizeObserver(() => { if (editorIsOpen()) repaint(); });
+  canvasObserver.observe(canvas);
+  canvasObserver.observe(vhfCanvas);
   function resizeEditor() {
     if (!active || !editorIsOpen()) return;
     finish();
     if (!strokes(active).length) activeSize = newSize(active);
+    if (activeVhf && !strokes(activeVhf).length) activeVhfSize = newSize(activeVhf);
     layoutEditor(); repaint();
   }
   window.addEventListener("resize", resizeEditor);

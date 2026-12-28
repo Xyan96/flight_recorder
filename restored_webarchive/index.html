@@ -124,9 +124,29 @@
       </header>
       <div class="handwriting-tools">
         <button id="undoHandwriting" type="button">↶ 撤销</button>
-        <button id="clearHandwriting" type="button">清空笔迹</button>
+        <div class="handwriting-clear-actions">
+          <button id="clearVhfHandwriting" type="button" hidden>清空频率</button>
+          <button id="clearHandwriting" type="button">清空笔迹</button>
+        </div>
       </div>
-      <canvas id="handwritingCanvas" width="1200" height="360" role="img" aria-label="手写画布"></canvas>
+      <div class="handwriting-workspace">
+        <div id="handwritingVhfPane" class="handwriting-pane handwriting-vhf-pane" hidden>
+          <div class="handwriting-pane-label">联络对象</div>
+          <div id="handwritingVhfStage" class="handwriting-stage">
+            <canvas id="handwritingVhfCanvas" width="260" height="160" role="img" aria-label="联络对象手写画布"></canvas>
+            <div id="handwritingVhfLocked" class="handwriting-locked" hidden>
+              <span id="handwritingVhfLockedValue" class="handwriting-locked-value"></span>
+              <span id="handwritingVhfLockedHint" class="handwriting-locked-hint"></span>
+            </div>
+          </div>
+        </div>
+        <div class="handwriting-pane handwriting-note-pane">
+          <div id="handwritingNoteLabel" class="handwriting-pane-label" hidden>联络记录</div>
+          <div id="handwritingNoteStage" class="handwriting-stage">
+            <canvas id="handwritingCanvas" width="1200" height="360" role="img" aria-label="手写画布"></canvas>
+          </div>
+        </div>
+      </div>
       <p id="handwritingStatus" role="alert"></p>
     </dialog>
     <script src="storage.js?v=1.2.2-b18"></script>
