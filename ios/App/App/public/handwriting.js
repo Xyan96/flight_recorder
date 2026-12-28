@@ -465,54 +465,63 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
     return [Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)),
       Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height))];
   }
-  function bindCanvas(targetCanvas, getEntry, getSize, getLocked) {
-    targetCanvas.addEventListener("pointerdown", event => {
-      event.preventDefault();
-      const entry = getEntry(), size = getSize();
-      if (!entry || drawing || getLocked() || event.button !== 0 || !event.isPrimary) return;
-      const bounds = targetCanvas.getBoundingClientRect();
-      // WKWebView may deliver a captured pointer to the canvas after modal layout
-      // changes, even when the contact is over a toolbar button. Never turn that
-      // contact into a clamped edge dot (which would consume the next Undo).
-      if (event.clientX < bounds.left || event.clientX > bounds.right ||
-          event.clientY < bounds.top || event.clientY > bounds.bottom) return;
-      if (strokes(entry).length >= 512) { status.textContent = "本格笔划较多，请撤销或清理后继续。"; return; }
-      const target = page(true);
-      if (!target) return;
-      const ink = strokes(entry);
-      remember(entry);
-      const stroke = [point(event, bounds)];
-      target[entry.key] = { ...cell(entry), strokes: [...ink, stroke],
-        ...(!ink.length ? { canvasSize: size.slice() } : {}) };
-      drawing = { id: event.pointerId, bounds, stroke, canvas: targetCanvas, entry, size };
-      targetCanvas.setPointerCapture(event.pointerId);
-      if (entry.input.matches(".comm-note")) stampRow(entry.input);
-      repaint();
-    });
-    targetCanvas.addEventListener("pointermove", event => {
-      if (!drawing || drawing.canvas !== targetCanvas || drawing.id !== event.pointerId) return;
-      event.preventDefault();
-      const events = event.getCoalescedEvents?.();
-      for (const sample of events?.length ? events : [event]) {
-        const p = point(sample, drawing.bounds), last = drawing.stroke[drawing.stroke.length - 1];
-        if (Math.hypot((p[0] - last[0]) * drawing.size[0], (p[1] - last[1]) * drawing.size[1]) > 0.6) drawing.stroke.push(p);
-        if (drawing.stroke.length >= 8192) { finish(); break; }
-      }
-      requestPaint();
-    });
-    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
-      targetCanvas.addEventListener(type, event => {
-        if (drawing?.canvas === targetCanvas && drawing.id === event.pointerId) finish();
-      });
+  dialog.addEventListener("pointerdown", event => {
+    if (!active || drawing || buttonTap || event.button !== 0 || !event.isPrimary) return;
+    let targetCanvas = event.target;
+    // WKWebView can deliver a bottom-edge press to the dialog or a pane.
+    // Recover only an actual canvas at the contact point, never a gap or toolbar.
+    if (targetCanvas !== canvas && targetCanvas !== vhfCanvas) {
+      if (targetCanvas !== dialog && !workspace.contains(targetCanvas)) return;
+      targetCanvas = document.elementFromPoint(event.clientX, event.clientY);
+      if (targetCanvas !== canvas && targetCanvas !== vhfCanvas) return;
     }
+    const isVhf = targetCanvas === vhfCanvas;
+    if (isVhf && (!activeVhf || isVhfLocked(activeVhf))) return;
+    const entry = isVhf ? activeVhf : active;
+    const size = isVhf ? activeVhfSize : activeSize;
+    event.preventDefault();
+    const bounds = targetCanvas.getBoundingClientRect();
+    // WKWebView may deliver a captured pointer to the canvas after modal layout
+    // changes, even when the contact is over a toolbar button. Never turn that
+    // contact into a clamped edge dot (which would consume the next Undo).
+    if (event.clientX < bounds.left || event.clientX > bounds.right ||
+        event.clientY < bounds.top || event.clientY > bounds.bottom) return;
+    if (strokes(entry).length >= 512) { status.textContent = "本格笔划较多，请撤销或清理后继续。"; return; }
+    const target = page(true);
+    if (!target) return;
+    const ink = strokes(entry);
+    remember(entry);
+    const stroke = [point(event, bounds)];
+    target[entry.key] = { ...cell(entry), strokes: [...ink, stroke],
+      ...(!ink.length ? { canvasSize: size.slice() } : {}) };
+    drawing = { id: event.pointerId, bounds, stroke, canvas: targetCanvas, entry, size };
+    try { targetCanvas.setPointerCapture(event.pointerId); } catch { /* Retargeted or synthetic pointer. */ }
+    if (entry.input.matches(".comm-note")) stampRow(entry.input);
+    repaint();
+  });
+  // Keep the entire stroke on its starting canvas even if pointer capture fails.
+  dialog.addEventListener("pointermove", event => {
+    if (!drawing || drawing.id !== event.pointerId) return;
+    event.preventDefault();
+    const events = event.getCoalescedEvents?.();
+    for (const sample of events?.length ? events : [event]) {
+      const p = point(sample, drawing.bounds), last = drawing.stroke[drawing.stroke.length - 1];
+      if (Math.hypot((p[0] - last[0]) * drawing.size[0], (p[1] - last[1]) * drawing.size[1]) > 0.6) drawing.stroke.push(p);
+      if (drawing.stroke.length >= 8192) { finish(); break; }
+    }
+    requestPaint();
+  });
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    dialog.addEventListener(type, event => {
+      if (!drawing || drawing.id !== event.pointerId) return;
+      if (type !== "lostpointercapture" || event.target === drawing.canvas) finish();
+    });
   }
-  bindCanvas(canvas, () => active, () => activeSize, () => false);
-  bindCanvas(vhfCanvas, () => activeVhf, () => activeVhfSize, () => isVhfLocked(activeVhf));
 
   // The top-layer modal makes the underlying app inert. Backdrop taps never close it.
   dialog.addEventListener("cancel", event => event.preventDefault());
   dialog.addEventListener("touchmove", event => {
-    if (event.target === canvas || event.target === vhfCanvas) event.preventDefault();
+    if (event.target === canvas || event.target === vhfCanvas || drawing) event.preventDefault();
   }, { passive: false });
   inkButtons.set(undo, () => {
     finish();

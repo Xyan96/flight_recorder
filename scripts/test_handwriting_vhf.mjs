@@ -217,6 +217,37 @@ try {
       await close(page);
     });
 
+    await check(size, 'retargeted bottom-edge pen strokes stay in the correct pane and ignore the gap', async page => {
+      await open(page);
+      const vhf = await page.locator('#handwritingVhfCanvas').boundingBox();
+      const note = await page.locator('#handwritingCanvas').boundingBox();
+      async function stroke(target, id, x, y) {
+        const pointer = {pointerId: id, pointerType: 'pen', isPrimary: true, button: 0, clientX: x, clientY: y};
+        await page.locator(target).dispatchEvent('pointerdown', pointer);
+        const end = {...pointer, clientX: x + 15, clientY: y - 8};
+        await page.locator('#handwritingEditor').dispatchEvent('pointermove', end);
+        await page.locator('#handwritingEditor').dispatchEvent('pointerup', end);
+        await settle(page);
+      }
+      await stroke('#handwritingEditor', 80, (vhf.x + vhf.width + note.x) / 2, vhf.y + vhf.height / 2);
+      assert.deepEqual(await strokesOf(page, 'vhf-rest-1'), []);
+      assert.deepEqual(await strokesOf(page, 'comm-note-1'), []);
+      await stroke('#handwritingEditor', 81, vhf.x + vhf.width * .3, vhf.y + vhf.height * .97);
+      const left = await strokesOf(page, 'vhf-rest-1');
+      assert.equal(left.length, 1);
+      assert.ok(left[0].length >= 2 && left[0][0][1] > .95);
+      assert.deepEqual(await strokesOf(page, 'comm-note-1'), []);
+      await stroke('#handwritingNoteStage', 82, note.x + note.width * .3, note.y + note.height * .97);
+      const right = await strokesOf(page, 'comm-note-1');
+      assert.equal(right.length, 1);
+      assert.ok(right[0].length >= 2 && right[0][0][1] > .95);
+      assert.deepEqual(await strokesOf(page, 'vhf-rest-1'), left);
+      await page.locator('#undoHandwriting').click();
+      assert.deepEqual(await strokesOf(page, 'comm-note-1'), []);
+      assert.deepEqual(await strokesOf(page, 'vhf-rest-1'), left);
+      await close(page);
+    });
+
     await check(size, 'global chronological undo and independent per-zone clear', async page => {
       await open(page, 'comm-note-1');
       assert.equal(await page.locator('#undoHandwriting').isDisabled(), true);

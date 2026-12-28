@@ -2,6 +2,7 @@ import Capacitor
 import UIKit
 import UniformTypeIdentifiers
 import CoreFoundation
+import WebKit
 
 // The installed WKWebView cannot rely on a browser download attribute to save
 // a Blob. Export a local file through the system Files picker instead.
@@ -163,8 +164,83 @@ public final class FlightBackupPlugin: CAPPlugin, CAPBridgedPlugin, UIDocumentPi
 }
 
 class FlightBridgeViewController: CAPBridgeViewController {
+    private static let defaultLightBackground = UIColor(red: 231.0 / 255.0, green: 225.0 / 255.0, blue: 212.0 / 255.0, alpha: 1.0)
+    private var themeColorObservation: NSKeyValueObservation?
+    private var pageLoadObservation: NSKeyValueObservation?
+    private var lastCornerInset: CGFloat?
+    private var currentStatusBarStyle: UIStatusBarStyle = .darkContent
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        currentStatusBarStyle
+    }
+
     override func capacitorDidLoad() {
         bridge?.registerPluginInstance(FlightBackupPlugin())
         bridge?.registerPluginInstance(FlightStoragePlugin())
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        applyChromeAppearance(Self.defaultLightBackground)
+        guard let webView else { return }
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        if #available(iOS 26.0, *) {
+            // A new document loses its CSS variables even if the window hasn't moved.
+            pageLoadObservation = webView.observe(\.isLoading, options: [.initial, .new]) { [weak self] webView, _ in
+                guard !webView.isLoading else { return }
+                self?.lastCornerInset = nil
+                self?.updateWindowCornerInset()
+            }
+        }
+        if let themeColor = webView.themeColor {
+            applyChromeAppearance(themeColor)
+        }
+        themeColorObservation = webView.observe(\.themeColor, options: [.new]) { [weak self] webView, _ in
+            guard let color = webView.themeColor else { return }
+            DispatchQueue.main.async {
+                self?.applyChromeAppearance(color)
+            }
+        }
+    }
+
+    deinit {
+        pageLoadObservation?.invalidate()
+        themeColorObservation?.invalidate()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateWindowCornerInset()
+    }
+
+    private func updateWindowCornerInset() {
+        guard #available(iOS 26.0, *), let webView, webView.window != nil, !webView.isLoading else { return }
+        // The ordinary safe area can include the iPad window controls. Keep the
+        // web view edge-to-edge and let only the first caption avoid that corner.
+        let inset = webView.edgeInsets(for: .safeArea(cornerAdaptation: .horizontal)).left
+        guard inset != lastCornerInset else { return }
+        lastCornerInset = inset
+        webView.evaluateJavaScript("document.documentElement.style.setProperty('--window-corner-left', '\(inset)px')")
+    }
+
+    private func applyChromeAppearance(_ color: UIColor) {
+        view.backgroundColor = color
+        if let webView {
+            webView.backgroundColor = color
+            webView.scrollView.backgroundColor = color
+            webView.underPageBackgroundColor = color
+        }
+        let nextStyle: UIStatusBarStyle = Self.isDark(color) ? .lightContent : .darkContent
+        if nextStyle != currentStatusBarStyle {
+            currentStatusBarStyle = nextStyle
+            setNeedsStatusBarAppearanceUpdate()
+        }
+    }
+
+    private static func isDark(_ color: UIColor) -> Bool {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return false }
+        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return luminance < 0.5
     }
 }

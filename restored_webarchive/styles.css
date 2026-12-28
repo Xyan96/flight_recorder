@@ -85,7 +85,11 @@ button:disabled {
   height: var(--app-height);
   min-height: var(--app-height);
   margin: 0;
-  padding: 6px;
+  padding:
+    calc(6px + env(safe-area-inset-top, 0px))
+    calc(6px + env(safe-area-inset-right, 0px))
+    calc(6px + env(safe-area-inset-bottom, 0px))
+    calc(6px + env(safe-area-inset-left, 0px));
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -124,6 +128,15 @@ button:disabled {
     minmax(158px, 1fr)
     minmax(228px, 1.16fr)
     minmax(196px, 1fr);
+}
+
+.aircraft-caption {
+  /* The label already starts 14px inside the safe area (16px in narrow windows).
+     Keep at least 4px clear of the controls and leave room for both characters. */
+  margin-inline-start: clamp(0px,
+    calc(var(--window-corner-left, 0px) - env(safe-area-inset-left, 0px) - 10px),
+    calc(100% - 2em));
+  white-space: nowrap;
 }
 
 .preflight {
@@ -646,7 +659,11 @@ output {
 
   .app-shell {
     height: auto;
-    padding: 8px;
+    padding:
+      calc(8px + env(safe-area-inset-top, 0px))
+      calc(8px + env(safe-area-inset-right, 0px))
+      calc(8px + env(safe-area-inset-bottom, 0px))
+      calc(8px + env(safe-area-inset-left, 0px));
   }
 
   .top-bar,
@@ -772,7 +789,7 @@ output {
 body.handwriting-open { overflow: hidden; }
 .handwriting-dialog {
   width: min(940px, calc(100vw - 28px));
-  max-height: calc(var(--app-height, 100vh) - 28px);
+  max-height: calc(var(--app-height, 100vh) - 28px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   margin: auto;
   padding: 18px;
   border: 1px solid var(--grid-line);
