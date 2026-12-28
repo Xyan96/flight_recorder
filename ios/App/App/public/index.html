@@ -4,7 +4,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-title" content="飞行记录">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
-    <meta name="theme-color" content="#f7f3e8">
+    <meta name="theme-color" content="#e7e1d4">
     <title>飞行联络与巡航检查记录</title>
     <link rel="manifest" href="manifest.json">
     <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
@@ -14,7 +14,7 @@
   <body>
     <main class="app-shell">
       <header class="top-bar">
-        <label>机号<span class="prefix-field"><span>B-</span><input id="aircraftNo" autocomplete="off" inputmode="numeric" maxlength="4"></span></label>
+        <label><span class="aircraft-caption">机号</span><span class="prefix-field"><span>B-</span><input id="aircraftNo" autocomplete="off" inputmode="numeric" maxlength="4"></span></label>
         <label>航班号<span class="prefix-field"><span>CA</span><input id="flightNo" autocomplete="off" inputmode="numeric" maxlength="4"></span></label>
         <label>航段<span class="sector-field"><input id="sectorFrom" autocomplete="off" maxlength="4" placeholder="PEK"><span>-</span><input id="sectorTo" autocomplete="off" maxlength="4" placeholder="CTU"></span></label>
         <label class="captain-field">带队机长<span class="captain-wrap"><input id="captain" autocomplete="off" placeholder="姓名"><span class="fn-field"><span>FN:</span><input id="captainFn" autocomplete="off" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="档案号"></span></span></label>

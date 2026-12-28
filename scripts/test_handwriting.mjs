@@ -50,6 +50,24 @@ async function check(size,name,fn,initial){
 }
 try{
 for(const size of sizes){
+ await check(size,'iPad window controls move only the aircraft caption and restore it in full screen',async p=>{
+  const layout = inset => p.evaluate(left => {
+   document.documentElement.style.setProperty('--window-corner-left', left + 'px');
+   const field = document.querySelector('#aircraftNo');
+   const caption = document.createRange();
+   caption.selectNodeContents(field.labels[0].querySelector('.aircraft-caption'));
+   const {left: start, right: end} = caption.getBoundingClientRect();
+   return {start, end, input: field.getBoundingClientRect().toJSON(), header: field.closest('header').getBoundingClientRect().toJSON()};
+  }, inset);
+  const full = await layout(0);
+  const floating = await layout(66);
+  assert.ok(floating.start >= 66 && floating.end <= floating.input.right);
+  assert.deepEqual(floating.input, full.input);
+  assert.deepEqual(floating.header, full.header);
+  await p.locator('.aircraft-caption').click();
+  assert.equal(await p.locator('#aircraftNo').evaluate(el => el === document.activeElement), true);
+  assert.deepEqual(await layout(0), full);
+ });
  await check(size,'original field structure and typed-input exclusion',async p=>{
   assert.equal(await p.locator('.comm-row').count(),8);assert.equal(await p.locator('.check-card').count(),5);assert.equal(await p.locator('.handwriting-entry').count(),9);
   assert.equal(await p.locator('.utc-time').count(),8);assert.equal(await p.locator('.vhf-rest').count(),8);assert.equal(await p.locator('#todo').count(),1);assert.equal(await entry(p,'todo').count(),1);assert.equal(await p.locator('[data-ink-key^="utc-time"],[data-ink-key^="vhf-rest"]').count(),0);
@@ -116,6 +134,15 @@ for(const size of sizes){
  await check(size,'toolbar-coordinate pointer retargeted to canvas activates Undo once without adding ink',async p=>{
   await open(p);await draw(p);const before=await ink(p);await p.locator('#clearHandwriting').click();const target=await p.locator('#undoHandwriting').boundingBox();const event={pointerId:99,pointerType:'touch',isPrimary:true,button:0,clientX:target.x+target.width/2,clientY:target.y+target.height/2};
   await p.locator('#handwritingCanvas').dispatchEvent('pointerdown',event);await p.locator('#handwritingCanvas').dispatchEvent('pointerup',event);assert.deepEqual(await ink(p),before);await p.locator('#undoHandwriting').dispatchEvent('click',{detail:1,clientX:event.clientX,clientY:event.clientY});assert.deepEqual(await ink(p),before);await close(p);
+ });
+ await check(size,'lower-canvas pointer retargeted to dialog still starts ink while outside dialog taps do not',async p=>{
+  await open(p);const b=await p.locator('#handwritingCanvas').boundingBox();const d=await p.locator('#handwritingEditor').boundingBox();
+  const outside={pointerId:101,pointerType:'pen',isPrimary:true,button:0,clientX:d.x+8,clientY:d.y+8};
+  await p.locator('#handwritingEditor').dispatchEvent('pointerdown',outside);await p.locator('#handwritingEditor').dispatchEvent('pointerup',outside);assert.deepEqual(await ink(p),[]);
+  const start={pointerId:102,pointerType:'pen',isPrimary:true,button:0,clientX:b.x+b.width*.2,clientY:b.y+b.height*.9};
+  const end={...start,clientX:b.x+b.width*.75,clientY:b.y+b.height*.92};
+  await p.locator('#handwritingEditor').dispatchEvent('pointerdown',start);await p.locator('#handwritingEditor').dispatchEvent('pointermove',end);await p.locator('#handwritingEditor').dispatchEvent('pointerup',end);
+  const strokes=await ink(p);assert.equal(strokes.length,1);assert.ok(strokes[0].length>=2 && strokes[0][0][1]>.85 && strokes[0].at(-1)[1]>.85);await close(p);
  });
  await check(size,'notes handwriting excludes text and never becomes a communication shortcut field',async p=>{
   const note=p.locator('#todo');assert.equal(await note.evaluate(e=>e.classList.contains('comm-note')),false);await note.fill('Fictional note');assert.equal(await entry(p,'todo').isDisabled(),true);await note.fill('');await open(p,'todo');await draw(p,[[.3,.35],[.6,.6]],'touch');const original=await ink(p,0,'todo');await close(p);

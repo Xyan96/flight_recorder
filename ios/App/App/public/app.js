@@ -680,6 +680,8 @@ let handwriting = null;
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   $("#themeToggle").textContent = theme === "dark" ? "☀" : "☾";
+  const themeColor = $('meta[name="theme-color"]');
+  if (themeColor) themeColor.setAttribute("content", theme === "dark" ? "#111418" : "#e7e1d4");
   try { storage.setItem(THEME_KEY, theme); } catch (error) { storage.report(error); }
   handwriting?.render();
 }

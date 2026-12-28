@@ -350,7 +350,7 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
     return [Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)),
       Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height))];
   }
-  canvas.addEventListener("pointerdown", event => {
+  function startStroke(event) {
     event.preventDefault();
     if (!active || drawing || event.button !== 0 || !event.isPrimary) return;
     const bounds = canvas.getBoundingClientRect();
@@ -368,11 +368,11 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
     target[active.key] = { ...cell(active), strokes: [...ink, stroke],
       ...(!ink.length ? { canvasSize: activeSize.slice() } : {}) };
     drawing = { id: event.pointerId, bounds, stroke };
-    canvas.setPointerCapture(event.pointerId);
+    try { canvas.setPointerCapture(event.pointerId); } catch { /* Synthetic/retargeted pointer. */ }
     if (active.input.matches(".comm-note")) stampRow(active.input);
     repaint();
-  });
-  canvas.addEventListener("pointermove", event => {
+  }
+  function moveStroke(event) {
     if (!drawing || drawing.id !== event.pointerId) return;
     event.preventDefault();
     const events = event.getCoalescedEvents?.();
@@ -382,14 +382,33 @@ window.createFlightHandwriting = function ({ getState, persist, hidePhrases, sta
       if (drawing.stroke.length >= 8192) { finish(); break; }
     }
     requestPaint();
+  }
+  canvas.addEventListener("pointerdown", startStroke);
+  // Defense-in-depth for WKWebView top-layer <dialog> hit-test offsets: if a
+  // pointerdown lands inside the canvas bounds (and elementFromPoint resolves
+  // to the canvas) while WebKit targets the dialog itself, still begin ink.
+  dialog.addEventListener("pointerdown", event => {
+    if (event.target !== dialog || buttonTap || !active || drawing || event.button !== 0 || !event.isPrimary) return;
+    const bounds = canvas.getBoundingClientRect();
+    if (event.clientX < bounds.left || event.clientX > bounds.right ||
+        event.clientY < bounds.top || event.clientY > bounds.bottom) return;
+    if (document.elementFromPoint(event.clientX, event.clientY) !== canvas) return;
+    startStroke(event);
+  });
+  canvas.addEventListener("pointermove", moveStroke);
+  dialog.addEventListener("pointermove", event => {
+    if (event.target !== canvas) moveStroke(event);
   });
   for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
     canvas.addEventListener(type, event => { if (drawing?.id === event.pointerId) finish(); });
   }
+  for (const type of ["pointerup", "pointercancel"]) {
+    dialog.addEventListener(type, event => { if (event.target !== canvas && drawing?.id === event.pointerId) finish(); });
+  }
   // The top-layer modal makes the underlying app inert. Backdrop taps never close it.
   dialog.addEventListener("cancel", event => event.preventDefault());
   dialog.addEventListener("touchmove", event => {
-    if (event.target === canvas) event.preventDefault();
+    if (event.target === canvas || drawing) event.preventDefault();
   }, { passive: false });
   inkButtons.set(undo, () => {
     finish();
