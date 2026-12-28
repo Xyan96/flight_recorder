@@ -1,6 +1,6 @@
 {
   "name": "flight-recorder",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "private": true,
   "description": "Offline-first iPad flight communication and cruise-check recorder.",
   "scripts": {

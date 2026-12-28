@@ -1,14 +1,14 @@
-const CACHE_VERSION = "1.2.2-b18";
+const CACHE_VERSION = "1.2.3-b19";
 const APP_SCOPE = new URL(self.registration.scope);
 const CACHE_PREFIX = `flight-log-cache-scope:${encodeURIComponent(APP_SCOPE.href)}:`;
 const CACHE_NAME = `${CACHE_PREFIX}${CACHE_VERSION}`;
 const ASSETS = [
   "./",
   "./index.html",
-  "./styles.css?v=1.2.2-b18",
-  "./storage.js?v=1.2.2-b18",
-  "./app.js?v=1.2.2-b18",
-  "./handwriting.js?v=1.2.2-b18",
+  "./styles.css?v=1.2.3-b19",
+  "./storage.js?v=1.2.3-b19",
+  "./app.js?v=1.2.3-b19",
+  "./handwriting.js?v=1.2.3-b19",
   "./manifest.json",
   "./icon.svg",
   "./icon-180.png",
